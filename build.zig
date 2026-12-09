@@ -1,7 +1,12 @@
+const builtin = @import("builtin");
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = b.standardTargetOptions(.{
+        .default_target = .{
+            .abi = if (builtin.os.tag == .linux) .gnu else null,
+        },
+    });
     const optimize = b.standardOptimizeOption(.{});
 
     const prop_mod = b.addModule("prop", .{
@@ -20,6 +25,7 @@ pub fn build(b: *std.Build) void {
     const mod = b.addModule("puppet", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = true,
         .imports = &.{
             .{ .name = "prop", .module = prop_mod },
             .{ .name = "core", .module = core_mod },
@@ -32,6 +38,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .link_libc = true,
             .imports = &.{
                 .{ .name = "puppet", .module = mod },
                 .{ .name = "prop", .module = prop_mod },

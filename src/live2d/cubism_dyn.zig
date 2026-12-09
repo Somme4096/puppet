@@ -1,0 +1,371 @@
+const std = @import("std");
+const prop = @import("prop");
+
+pub const csm_alignof_moc: usize = 64;
+pub const csm_alignof_model: usize = 16;
+
+pub const CsmVector2 = extern struct {
+    x: f32,
+    y: f32,
+};
+
+pub const CsmMoc = opaque {};
+pub const CsmModel = opaque {};
+pub const CsmVersion = u32;
+pub const CsmLogFunction = ?*const fn (message: [*:0]const u8) callconv(.c) void;
+
+pub const constant_flags = struct {
+    pub const blend_additive: u8 = 1 << 0;
+    pub const blend_multiplicative: u8 = 1 << 1;
+    pub const is_double_sided: u8 = 1 << 2;
+    pub const is_inverted_mask: u8 = 1 << 3;
+};
+
+pub const dynamic_flags = struct {
+    pub const is_visible: u8 = 1 << 0;
+    pub const visibility_did_change: u8 = 1 << 1;
+    pub const opacity_did_change: u8 = 1 << 2;
+    pub const draw_order_did_change: u8 = 1 << 3;
+    pub const render_order_did_change: u8 = 1 << 4;
+    pub const vertex_positions_did_change: u8 = 1 << 5;
+};
+
+pub const LoadError = error{
+    CubismCoreLibraryNotFound,
+    CubismCoreSymbolMissing,
+    InvalidMocConsistency,
+    MocReviveFailed,
+    ModelInitializeFailed,
+    ModelBufferTooSmall,
+};
+
+pub const LoadStatus = enum {
+    loaded,
+    library_not_found,
+    symbol_missing,
+};
+
+pub const LoadDiagnostics = struct {
+    status: LoadStatus = .library_not_found,
+    missing_symbol: ?[]const u8 = null,
+    attempted_count: usize = 0,
+};
+
+pub const default_library_candidates = [_][]const u8{
+    "libLive2DCubismCore.so",
+    "./libLive2DCubismCore.so",
+    "/usr/local/lib/libLive2DCubismCore.so",
+    "/home/linuxbrew/.linuxbrew/lib/libLive2DCubismCore.so",
+    "libLive2DCubismCore.dylib",
+    "Live2DCubismCore.dll",
+};
+
+pub const Api = struct {
+    csmGetVersion: *const fn () callconv(.c) CsmVersion,
+    csmGetLatestMocVersion: ?*const fn () callconv(.c) u32 = null,
+    csmGetMocVersion: ?*const fn (address: *const anyopaque, size: u32) callconv(.c) u32 = null,
+    csmHasMocConsistency: ?*const fn (address: *const anyopaque, size: u32) callconv(.c) c_int = null,
+    csmReviveMocInPlace: *const fn (address: *anyopaque, size: u32) callconv(.c) ?*CsmMoc,
+    csmGetSizeofModel: *const fn (moc: *const CsmMoc) callconv(.c) u32,
+    csmInitializeModelInPlace: *const fn (moc: *const CsmMoc, address: *anyopaque, size: u32) callconv(.c) ?*CsmModel,
+    csmUpdateModel: *const fn (model: *CsmModel) callconv(.c) void,
+    csmReadCanvasInfo: ?*const fn (
+        model: *const CsmModel,
+        out_size_in_pixels: *CsmVector2,
+        out_origin_in_pixels: *CsmVector2,
+        out_pixels_per_unit: *f32,
+    ) callconv(.c) void = null,
+    csmGetParameterCount: *const fn (model: *const CsmModel) callconv(.c) c_int,
+    csmGetParameterIds: *const fn (model: *const CsmModel) callconv(.c) [*]const [*:0]const u8,
+    csmGetParameterMinimumValues: *const fn (model: *const CsmModel) callconv(.c) [*]const f32,
+    csmGetParameterMaximumValues: *const fn (model: *const CsmModel) callconv(.c) [*]const f32,
+    csmGetParameterDefaultValues: *const fn (model: *const CsmModel) callconv(.c) [*]const f32,
+    csmGetParameterValues: *const fn (model: *CsmModel) callconv(.c) [*]f32,
+    csmGetDrawableCount: *const fn (model: *const CsmModel) callconv(.c) c_int,
+    csmGetDrawableIds: *const fn (model: *const CsmModel) callconv(.c) [*]const [*:0]const u8,
+    csmGetDrawableConstantFlags: ?*const fn (model: *const CsmModel) callconv(.c) [*]const u8 = null,
+    csmGetDrawableDynamicFlags: ?*const fn (model: *const CsmModel) callconv(.c) [*]const u8 = null,
+    csmGetDrawableTextureIndices: *const fn (model: *const CsmModel) callconv(.c) [*]const c_int,
+    csmGetDrawableDrawOrders: *const fn (model: *const CsmModel) callconv(.c) [*]const c_int,
+    csmGetDrawableRenderOrders: *const fn (model: *const CsmModel) callconv(.c) [*]const c_int,
+    csmGetDrawableOpacities: *const fn (model: *const CsmModel) callconv(.c) [*]const f32,
+    csmGetDrawableVertexCounts: *const fn (model: *const CsmModel) callconv(.c) [*]const c_int,
+    csmGetDrawableVertexPositions: *const fn (model: *const CsmModel) callconv(.c) [*]const [*]const CsmVector2,
+    csmGetDrawableVertexUvs: *const fn (model: *const CsmModel) callconv(.c) [*]const [*]const CsmVector2,
+    csmGetDrawableIndexCounts: *const fn (model: *const CsmModel) callconv(.c) [*]const c_int,
+    csmGetDrawableIndices: *const fn (model: *const CsmModel) callconv(.c) [*]const [*]const u16,
+    csmResetDrawableDynamicFlags: ?*const fn (model: *CsmModel) callconv(.c) void = null,
+};
+
+pub const Library = struct {
+    dynlib: std.DynLib,
+    api: Api,
+
+    pub fn open(explicit_path: ?[]const u8, diagnostics: ?*LoadDiagnostics) LoadError!Library {
+        var diag: LoadDiagnostics = .{};
+        defer if (diagnostics) |out| {
+            out.* = diag;
+        };
+
+        var opened: ?std.DynLib = null;
+        if (explicit_path) |path| {
+            if (path.len > 0) {
+                diag.attempted_count += 1;
+                if (std.DynLib.open(path)) |lib| {
+                    opened = lib;
+                } else |_| {
+                    diag.status = .library_not_found;
+                    return LoadError.CubismCoreLibraryNotFound;
+                }
+            }
+        }
+
+        if (opened == null) {
+            for (default_library_candidates) |candidate| {
+                diag.attempted_count += 1;
+                if (std.DynLib.open(candidate)) |lib| {
+                    opened = lib;
+                    break;
+                } else |_| {}
+            }
+        }
+
+        var lib = opened orelse {
+            diag.status = .library_not_found;
+            return LoadError.CubismCoreLibraryNotFound;
+        };
+        errdefer lib.close();
+
+        const api = resolveApi(&lib, &diag) catch |err| {
+            diag.status = .symbol_missing;
+            return err;
+        };
+
+        diag.status = .loaded;
+        return .{
+            .dynlib = lib,
+            .api = api,
+        };
+    }
+
+    pub fn close(self: *Library) void {
+        self.dynlib.close();
+    }
+
+    pub fn version(self: *const Library) CsmVersion {
+        return self.api.csmGetVersion();
+    }
+};
+
+fn resolveSymbol(
+    lib: *std.DynLib,
+    comptime T: type,
+    comptime name: [:0]const u8,
+    diag: *LoadDiagnostics,
+) LoadError!T {
+    return lib.lookup(T, name) orelse {
+        diag.missing_symbol = name;
+        return LoadError.CubismCoreSymbolMissing;
+    };
+}
+
+fn resolveApi(lib: *std.DynLib, diag: *LoadDiagnostics) LoadError!Api {
+    return .{
+        .csmGetVersion = try resolveSymbol(lib, *const fn () callconv(.c) CsmVersion, "csmGetVersion", diag),
+        .csmGetLatestMocVersion = lib.lookup(*const fn () callconv(.c) u32, "csmGetLatestMocVersion"),
+        .csmGetMocVersion = lib.lookup(*const fn (*const anyopaque, u32) callconv(.c) u32, "csmGetMocVersion"),
+        .csmHasMocConsistency = lib.lookup(*const fn (*const anyopaque, u32) callconv(.c) c_int, "csmHasMocConsistency"),
+        .csmReviveMocInPlace = try resolveSymbol(lib, *const fn (*anyopaque, u32) callconv(.c) ?*CsmMoc, "csmReviveMocInPlace", diag),
+        .csmGetSizeofModel = try resolveSymbol(lib, *const fn (*const CsmMoc) callconv(.c) u32, "csmGetSizeofModel", diag),
+        .csmInitializeModelInPlace = try resolveSymbol(lib, *const fn (*const CsmMoc, *anyopaque, u32) callconv(.c) ?*CsmModel, "csmInitializeModelInPlace", diag),
+        .csmUpdateModel = try resolveSymbol(lib, *const fn (*CsmModel) callconv(.c) void, "csmUpdateModel", diag),
+        .csmReadCanvasInfo = lib.lookup(
+            *const fn (*const CsmModel, *CsmVector2, *CsmVector2, *f32) callconv(.c) void,
+            "csmReadCanvasInfo",
+        ),
+        .csmGetParameterCount = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) c_int, "csmGetParameterCount", diag),
+        .csmGetParameterIds = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const [*:0]const u8, "csmGetParameterIds", diag),
+        .csmGetParameterMinimumValues = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const f32, "csmGetParameterMinimumValues", diag),
+        .csmGetParameterMaximumValues = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const f32, "csmGetParameterMaximumValues", diag),
+        .csmGetParameterDefaultValues = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const f32, "csmGetParameterDefaultValues", diag),
+        .csmGetParameterValues = try resolveSymbol(lib, *const fn (*CsmModel) callconv(.c) [*]f32, "csmGetParameterValues", diag),
+        .csmGetDrawableCount = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) c_int, "csmGetDrawableCount", diag),
+        .csmGetDrawableIds = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const [*:0]const u8, "csmGetDrawableIds", diag),
+        .csmGetDrawableConstantFlags = lib.lookup(*const fn (*const CsmModel) callconv(.c) [*]const u8, "csmGetDrawableConstantFlags"),
+        .csmGetDrawableDynamicFlags = lib.lookup(*const fn (*const CsmModel) callconv(.c) [*]const u8, "csmGetDrawableDynamicFlags"),
+        .csmGetDrawableTextureIndices = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const c_int, "csmGetDrawableTextureIndices", diag),
+        .csmGetDrawableDrawOrders = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const c_int, "csmGetDrawableDrawOrders", diag),
+        .csmGetDrawableRenderOrders = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const c_int, "csmGetDrawableRenderOrders", diag),
+        .csmGetDrawableOpacities = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const f32, "csmGetDrawableOpacities", diag),
+        .csmGetDrawableVertexCounts = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const c_int, "csmGetDrawableVertexCounts", diag),
+        .csmGetDrawableVertexPositions = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const [*]const CsmVector2, "csmGetDrawableVertexPositions", diag),
+        .csmGetDrawableVertexUvs = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const [*]const CsmVector2, "csmGetDrawableVertexUvs", diag),
+        .csmGetDrawableIndexCounts = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const c_int, "csmGetDrawableIndexCounts", diag),
+        .csmGetDrawableIndices = try resolveSymbol(lib, *const fn (*const CsmModel) callconv(.c) [*]const [*]const u16, "csmGetDrawableIndices", diag),
+        .csmResetDrawableDynamicFlags = lib.lookup(*const fn (*CsmModel) callconv(.c) void, "csmResetDrawableDynamicFlags"),
+    };
+}
+
+pub const CubismModel = struct {
+    api: *const Api,
+    moc_buf: []align(csm_alignof_moc) u8,
+    model_buf: []align(csm_alignof_model) u8,
+    moc: *CsmMoc,
+    model: *CsmModel,
+
+    pub fn initFromMocBytes(gpa: std.mem.Allocator, api: *const Api, moc_bytes: []const u8) !CubismModel {
+        if (moc_bytes.len == 0 or moc_bytes.len > std.math.maxInt(u32)) {
+            return LoadError.InvalidMocConsistency;
+        }
+        const moc_align: std.mem.Alignment = .fromByteUnits(csm_alignof_moc);
+        const moc_buf = try gpa.alignedAlloc(u8, moc_align, moc_bytes.len);
+        errdefer gpa.free(moc_buf);
+        @memcpy(moc_buf, moc_bytes);
+
+        const size_u32: u32 = @intCast(moc_buf.len);
+        if (api.csmHasMocConsistency) |check_fn| {
+            if (check_fn(moc_buf.ptr, size_u32) == 0) {
+                return LoadError.InvalidMocConsistency;
+            }
+        }
+
+        const moc = api.csmReviveMocInPlace(moc_buf.ptr, size_u32) orelse {
+            return LoadError.MocReviveFailed;
+        };
+
+        const model_size = api.csmGetSizeofModel(moc);
+        if (model_size == 0) return LoadError.ModelBufferTooSmall;
+
+        const model_align: std.mem.Alignment = .fromByteUnits(csm_alignof_model);
+        const model_buf = try gpa.alignedAlloc(u8, model_align, model_size);
+        errdefer gpa.free(model_buf);
+
+        const model = api.csmInitializeModelInPlace(moc, model_buf.ptr, model_size) orelse {
+            return LoadError.ModelInitializeFailed;
+        };
+
+        return .{
+            .api = api,
+            .moc_buf = moc_buf,
+            .model_buf = model_buf,
+            .moc = moc,
+            .model = model,
+        };
+    }
+
+    pub fn deinit(self: *CubismModel, gpa: std.mem.Allocator) void {
+        gpa.free(self.model_buf);
+        gpa.free(self.moc_buf);
+    }
+
+    pub fn update(self: *CubismModel) void {
+        self.api.csmUpdateModel(self.model);
+        if (self.api.csmResetDrawableDynamicFlags) |reset_fn| {
+            reset_fn(self.model);
+        }
+    }
+
+    pub fn parameterCount(self: *const CubismModel) usize {
+        const c = self.api.csmGetParameterCount(self.model);
+        return if (c > 0) @intCast(c) else 0;
+    }
+
+    pub fn findParameterIndex(self: *const CubismModel, id: []const u8) ?usize {
+        const count = self.parameterCount();
+        const ids = self.api.csmGetParameterIds(self.model);
+        for (0..count) |i| {
+            const c_str = std.mem.span(ids[i]);
+            if (std.mem.eql(u8, c_str, id)) return i;
+        }
+        return null;
+    }
+
+    pub fn getParameterDefaultById(self: *const CubismModel, id: []const u8) f32 {
+        const idx = self.findParameterIndex(id) orelse return 0.0;
+        return self.api.csmGetParameterDefaultValues(self.model)[idx];
+    }
+
+    pub fn getParameterById(self: *const CubismModel, id: []const u8) f32 {
+        const idx = self.findParameterIndex(id) orelse return 0.0;
+        return self.api.csmGetParameterValues(@constCast(self.model))[idx];
+    }
+
+    pub fn setParameterById(self: *CubismModel, id: []const u8, value: f32) void {
+        const idx = self.findParameterIndex(id) orelse return;
+        const min_v = self.api.csmGetParameterMinimumValues(self.model)[idx];
+        const max_v = self.api.csmGetParameterMaximumValues(self.model)[idx];
+        const safe = if (std.math.isFinite(value)) @max(min_v, @min(max_v, value)) else self.api.csmGetParameterDefaultValues(self.model)[idx];
+        self.api.csmGetParameterValues(self.model)[idx] = safe;
+    }
+
+    pub fn drawableCount(self: *const CubismModel) usize {
+        const c = self.api.csmGetDrawableCount(self.model);
+        return if (c > 0) @intCast(c) else 0;
+    }
+
+    pub fn drawableIsVisible(self: *const CubismModel, idx: usize) bool {
+        if (self.api.csmGetDrawableDynamicFlags) |flags_fn| {
+            return (flags_fn(self.model)[idx] & dynamic_flags.is_visible) != 0;
+        }
+        return true;
+    }
+
+    pub fn drawableConstantFlags(self: *const CubismModel, idx: usize) u8 {
+        if (self.api.csmGetDrawableConstantFlags) |flags_fn| {
+            return flags_fn(self.model)[idx];
+        }
+        return 0;
+    }
+
+    pub fn drawableTextureIndex(self: *const CubismModel, idx: usize) u32 {
+        const ti = self.api.csmGetDrawableTextureIndices(self.model)[idx];
+        return if (ti >= 0) @intCast(ti) else 0;
+    }
+
+    pub fn drawableRenderOrder(self: *const CubismModel, idx: usize) i32 {
+        return @intCast(self.api.csmGetDrawableRenderOrders(self.model)[idx]);
+    }
+
+    pub fn drawableOpacity(self: *const CubismModel, idx: usize) f32 {
+        return self.api.csmGetDrawableOpacities(self.model)[idx];
+    }
+
+    pub fn drawablePositions(self: *const CubismModel, idx: usize) []const CsmVector2 {
+        const n = self.api.csmGetDrawableVertexCounts(self.model)[idx];
+        if (n <= 0) return &.{};
+        return self.api.csmGetDrawableVertexPositions(self.model)[idx][0..@intCast(n)];
+    }
+
+    pub fn drawableUvs(self: *const CubismModel, idx: usize) []const CsmVector2 {
+        const n = self.api.csmGetDrawableVertexCounts(self.model)[idx];
+        if (n <= 0) return &.{};
+        return self.api.csmGetDrawableVertexUvs(self.model)[idx][0..@intCast(n)];
+    }
+
+    pub fn drawableIndices(self: *const CubismModel, idx: usize) []const u16 {
+        const n = self.api.csmGetDrawableIndexCounts(self.model)[idx];
+        if (n <= 0) return &.{};
+        return self.api.csmGetDrawableIndices(self.model)[idx][0..@intCast(n)];
+    }
+};
+
+test "missing proprietary CubismCore library returns structured LoadError without crashing" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            var diag: LoadDiagnostics = .{};
+            const use_explicit = smith.value(bool);
+            const path: ?[]const u8 = if (use_explicit) "/nonexistent/path/libLive2DCubismCore.so" else null;
+            if (Library.open(path, &diag)) |lib_val| {
+                var lib = lib_val;
+                defer lib.close();
+                try std.testing.expectEqual(LoadStatus.loaded, diag.status);
+                try std.testing.expect(lib.version() > 0);
+            } else |err| {
+                try std.testing.expectEqual(LoadError.CubismCoreLibraryNotFound, err);
+                try std.testing.expectEqual(LoadStatus.library_not_found, diag.status);
+                try std.testing.expect(diag.attempted_count >= 1);
+            }
+            try std.testing.expectEqual(@as(usize, 8), @sizeOf(CsmVector2));
+        }
+    }.property, .{});
+}
