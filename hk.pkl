@@ -1,0 +1,48 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+local checks = new Mapping<String, Step> {
+  ["zig-fmt"] {
+    glob = List("*.zig", "*.zig.zon")
+    check = "zig fmt --check {{files}}"
+    fix = "zig fmt {{files}}"
+  }
+  ["repo-lint"] {
+    depends = List("zig-fmt")
+    check = "zig build lint"
+  }
+  ["zig-test"] {
+    depends = List("repo-lint")
+    check = "zig build test"
+  }
+  ["strict-readme"] {
+    check = "strict check --repo . --deny-warnings README.md"
+  }
+  ["hk-validate"] {
+    glob = List("hk.pkl")
+    check = "hk validate --deny-warnings"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    stash = "git"
+    steps = checks
+  }
+  ["commit-msg"] {
+    steps {
+      ["conventional-commit"] = Builtins.check_conventional_commit
+      ["commit-msg-lint"] {
+        check = "zig build lint -- --commit-msg {{commit_msg_file}}"
+      }
+    }
+  }
+  ["check"] {
+    steps = checks
+  }
+  ["fix"] {
+    fix = true
+    steps = checks
+  }
+}

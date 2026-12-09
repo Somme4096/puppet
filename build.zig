@@ -1,0 +1,68 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const prop_mod = b.addModule("prop", .{
+        .root_source_file = b.path("src/prop.zig"),
+        .target = target,
+    });
+
+    const mod = b.addModule("puppet", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "prop", .module = prop_mod },
+        },
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "puppet",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "puppet", .module = mod },
+                .{ .name = "prop", .module = prop_mod },
+            },
+        }),
+    });
+
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run the puppet executable");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const lint_exe = b.addExecutable(.{
+        .name = "puppet-lint",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/lint.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "prop", .module = prop_mod },
+            },
+        }),
+    });
+
+    const lint_step = b.step("lint", "Run repository policy lints");
+    const run_lint = b.addRunArtifact(lint_exe);
+    run_lint.addPassthruArgs();
+    lint_step.dependOn(&run_lint.step);
+
+    const prop_tests = b.addTest(.{ .root_module = prop_mod });
+    const mod_tests = b.addTest(.{ .root_module = mod });
+    const exe_tests = b.addTest(.{ .root_module = exe.root_module });
+    const lint_tests = b.addTest(.{ .root_module = lint_exe.root_module });
+
+    const test_step = b.step("test", "Run all property tests");
+    test_step.dependOn(&b.addRunArtifact(prop_tests).step);
+    test_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+    test_step.dependOn(&b.addRunArtifact(lint_tests).step);
+}

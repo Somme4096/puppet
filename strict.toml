@@ -1,0 +1,19 @@
+# STRICT configuration for puppet documentation
+
+[terms]
+mise = "Component"
+hk = "Component"
+strict = "Component"
+zig = "Component"
+zls = "Component"
+
+[rules]
+profile = "standard"
+deny_warnings = true
+
+[files]
+include = ["README.md"]
+exclude = [".git/**", ".zig-cache/**", "zig-out/**"]
+
+[harvest]
+include_dirs = ["src", "tools"]
