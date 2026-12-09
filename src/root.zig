@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const prop = @import("prop");
+pub const core = @import("core/mod.zig");
 
 pub const version = "0.0.0";
 
