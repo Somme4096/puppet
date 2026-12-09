@@ -408,6 +408,7 @@ pub const DesktopApp = struct {
     settings_renderer: ?*abi.SDL_Renderer = null,
     settings_window_id: abi.SDL_WindowID = 0,
     running: bool = true,
+    save_requested: bool = false,
     preview_emotion: ?core.avatar.Emotion = null,
     verts: std.ArrayList(abi.SDL_Vertex) = .empty,
     indices: std.ArrayList(c_int) = .empty,
@@ -754,6 +755,9 @@ pub const DesktopApp = struct {
         self.applySettingsSync();
         if (res.preview_emotion) |emo| {
             self.preview_emotion = emo;
+        }
+        if (res.action == .save) {
+            self.save_requested = true;
         }
         if (res.action == .close) {
             self.closeSettingsWindow();
