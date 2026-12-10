@@ -469,13 +469,14 @@ pub const Live2dAvatar = struct {
 
         const touch_off = self.touch_reaction.sample(self.elapsed_s);
 
+        const motion_focus_scale: f32 = if (eye_out.mode == .follow) 0.2 else 1.0;
         const target_pose: spring.SpringPose = .{
-            .head_x = core.avatar.clampRange(motion_hx + act.head_x + touch_off.angle_x / 30.0, -1.0, 1.0),
-            .head_y = core.avatar.clampRange(motion_hy + act.head_y + (emo.head_pitch_y_deg + beat_angles.y + touch_off.angle_y) / 30.0, -1.0, 1.0),
-            .head_z = core.avatar.clampRange(motion_hz + act.head_z + (emo.head_tilt_z_deg + beat_angles.z + touch_off.angle_z) / 30.0, -1.0, 1.0),
-            .body_x = core.avatar.clampRange(motion_bx + touch_off.body_angle_x / 10.0, -1.0, 1.0),
-            .body_y = core.avatar.clampRange(motion_by + touch_off.body_angle_y / 10.0, -1.0, 1.0),
-            .body_z = core.avatar.clampRange(motion_bz + beat_angles.z * 0.25 / 10.0, -1.0, 1.0),
+            .head_x = core.avatar.clampRange(motion_hx * motion_focus_scale + act.head_x + touch_off.angle_x / 30.0, -1.0, 1.0),
+            .head_y = core.avatar.clampRange(motion_hy * motion_focus_scale + act.head_y + (emo.head_pitch_y_deg + beat_angles.y + touch_off.angle_y) / 30.0, -1.0, 1.0),
+            .head_z = core.avatar.clampRange(motion_hz * motion_focus_scale + act.head_z + (emo.head_tilt_z_deg + beat_angles.z + touch_off.angle_z) / 30.0, -1.0, 1.0),
+            .body_x = core.avatar.clampRange(motion_bx * motion_focus_scale + touch_off.body_angle_x / 10.0, -1.0, 1.0),
+            .body_y = core.avatar.clampRange(motion_by * motion_focus_scale + touch_off.body_angle_y / 10.0, -1.0, 1.0),
+            .body_z = core.avatar.clampRange(motion_bz * motion_focus_scale + beat_angles.z * 0.25 / 10.0, -1.0, 1.0),
             .mouth_form = core.avatar.clampRange(emo.mouth_form, -1.0, 1.0),
         };
 
@@ -493,7 +494,7 @@ pub const Live2dAvatar = struct {
         const pose: core.avatar.AvatarPoseOutput = .{
             .head_x = core.avatar.clampRange(spr_out.pose.head_x + eye_out.pose.head_x, -1.0, 1.0),
             .head_y = core.avatar.clampRange(spr_out.pose.head_y + eye_out.pose.head_y, -1.0, 1.0),
-            .head_z = core.avatar.clampRange(spr_out.pose.head_z, -1.0, 1.0),
+            .head_z = core.avatar.clampRange(spr_out.pose.head_z + eye_out.pose.head_z, -1.0, 1.0),
             .body_x = core.avatar.clampRange(spr_out.pose.body_x + eye_out.pose.body_x, -1.0, 1.0),
             .body_y = core.avatar.clampRange(spr_out.pose.body_y, -1.0, 1.0),
             .body_z = core.avatar.clampRange(spr_out.pose.body_z, -1.0, 1.0),
@@ -517,6 +518,9 @@ pub const Live2dAvatar = struct {
             if (self.active_motion) |*mot| {
                 const t = mot.sampleTime(self.motion_time_s);
                 for (mot.curves) |*curve| {
+                    if (std.mem.eql(u8, curve.id, "ParamEyeBallX") or std.mem.eql(u8, curve.id, "ParamEyeBallY")) {
+                        continue;
+                    }
                     const val = curve.evaluate(t);
                     switch (curve.target) {
                         .parameter => cm.setParameterById(curve.id, val),

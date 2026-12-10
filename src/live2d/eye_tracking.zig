@@ -64,9 +64,70 @@ pub const FocusBiasState = struct {
 pub const GazePose = struct {
     head_x: f32 = 0.0,
     head_y: f32 = 0.0,
+    head_z: f32 = 0.0,
     body_x: f32 = 0.0,
     eye_x: f32 = 0.0,
     eye_y: f32 = 0.0,
+};
+
+pub const FocusController = struct {
+    pub const epsilon: f32 = 0.01;
+    pub const max_speed: f32 = 40.0 / 7.5;
+    pub const acceleration_time: f32 = 1.0 / (0.15 * 1000.0);
+
+    target_x: f32 = 0.0,
+    target_y: f32 = 0.0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    vx: f32 = 0.0,
+    vy: f32 = 0.0,
+
+    pub fn focus(self: *FocusController, x_raw: f32, y_raw: f32, instant: bool) void {
+        self.target_x = core.avatar.clampRange(x_raw, -1.0, 1.0);
+        self.target_y = core.avatar.clampRange(y_raw, -1.0, 1.0);
+        if (instant) {
+            self.x = self.target_x;
+            self.y = self.target_y;
+        }
+    }
+
+    pub fn reset(self: *FocusController) void {
+        self.* = .{};
+    }
+
+    pub fn update(self: *FocusController, dt_s: f32) void {
+        const dt_ms = core.avatar.clampRange(dt_s, 0.0, 0.25) * 1000.0;
+        if (dt_ms <= 0.0) return;
+
+        const dx = self.target_x - self.x;
+        const dy = self.target_y - self.y;
+        if (@abs(dx) < epsilon and @abs(dy) < epsilon) return;
+
+        const d = @sqrt(dx * dx + dy * dy);
+        if (d < 1e-6) return;
+
+        const max_step_speed = max_speed / (1000.0 / dt_ms);
+        var ax = max_step_speed * (dx / d) - self.vx;
+        var ay = max_step_speed * (dy / d) - self.vy;
+        const a = @sqrt(ax * ax + ay * ay);
+        const max_a = max_step_speed * acceleration_time * dt_ms;
+        if (a > max_a and a > 1e-6) {
+            ax *= max_a / a;
+            ay *= max_a / a;
+        }
+
+        self.vx += ax;
+        self.vy += ay;
+        const v = @sqrt(self.vx * self.vx + self.vy * self.vy);
+        const max_v = 0.5 * (@sqrt(max_a * max_a + 8.0 * max_a * d) - max_a);
+        if (v > max_v and v > 1e-6) {
+            self.vx *= max_v / v;
+            self.vy *= max_v / v;
+        }
+
+        self.x = core.avatar.clampRange(self.x + self.vx, -1.0, 1.0);
+        self.y = core.avatar.clampRange(self.y + self.vy, -1.0, 1.0);
+    }
 };
 
 pub fn smoothingFactor(dt: f32, tau_seconds: f32) f32 {
@@ -433,6 +494,7 @@ pub const EyeTrackingStepOutput = struct {
 
 pub const EyeTrackingController = struct {
     idle_focus: IdleEyeFocus,
+    focus_controller: FocusController = .{},
     focus_bias: FocusBiasController = .{},
     auto_blink: AutoBlinkController,
     breath: BreathController = .{},
@@ -458,23 +520,35 @@ pub const EyeTrackingController = struct {
         const mode = resolveFocusTargetMode(cursor_tracking_enabled, gaze_target.active, eye_saccades_enabled);
         self.idle_focus.step(dt, mode == .idle);
 
-        const active_target: ?core.avatar.GazeTarget = switch (mode) {
-            .follow => gaze_target,
-            .idle => .{ .x = self.idle_focus.head_target_x, .y = self.idle_focus.head_target_y, .active = true },
-            .center => null,
-        };
-        _ = self.focus_bias.step(active_target, dt);
+        switch (mode) {
+            .follow => {
+                const clamped = gaze_target.clamped();
+                self.focus_controller.focus(clamped.x, clamped.y, false);
+            },
+            .idle => {
+                self.focus_controller.focus(self.idle_focus.head_target_x, self.idle_focus.head_target_y, false);
+            },
+            .center => {
+                self.focus_controller.focus(0.0, 0.0, false);
+            },
+        }
+        self.focus_controller.update(dt);
 
-        const base_pose: GazePose = .{
-            .eye_x = if (mode == .idle) self.idle_focus.eye_x else 0.0,
-            .eye_y = if (mode == .idle) self.idle_focus.eye_y else 0.0,
+        const fx = self.focus_controller.x;
+        const fy = self.focus_controller.y;
+        const out_pose: GazePose = .{
+            .head_x = fx,
+            .head_y = fy,
+            .head_z = core.avatar.clampRange(-fx * fy, -1.0, 1.0),
+            .body_x = fx,
+            .eye_x = if (mode == .idle) self.idle_focus.eye_x else fx,
+            .eye_y = if (mode == .idle) self.idle_focus.eye_y else fy,
         };
-        const biased = self.focus_bias.apply(base_pose);
         const blink = self.auto_blink.step(dt, auto_blink_enabled, base_left_eye, base_right_eye);
         const breath = self.breath.step(dt, idle_breathing_enabled);
 
         return .{
-            .pose = biased,
+            .pose = out_pose,
             .blink = blink,
             .breath = breath,
             .mode = mode,
@@ -530,6 +604,25 @@ test "focus bias, head-anchor projection, and eye tracking controller preserve b
             try std.testing.expect(mapped.width >= 0.0 and mapped.height >= 0.0);
             try std.testing.expectApproxEqAbs(@as(f32, 100.0), mapped.width, 1e-3);
             try std.testing.expectApproxEqAbs(@as(f32, 90.0), mapped.height, 1e-3);
+        }
+    }.property, .{});
+}
+
+test "FocusController converges smoothly toward full-range gaze targets" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const tx: f32 = if (smith.value(bool)) 1.0 else -1.0;
+            const ty = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -1000, 1000))) / 1000.0;
+            var ctrl = EyeTrackingController.init(smith.value(u64));
+            var last_res: EyeTrackingStepOutput = .{};
+            for (0..45) |_| {
+                last_res = ctrl.step(0.016, .{ .x = tx, .y = ty, .active = true }, true, true, true, true, 1.0, 1.0);
+            }
+            try std.testing.expectEqual(FocusTargetMode.follow, last_res.mode);
+            try std.testing.expect(@abs(last_res.pose.eye_x - tx) < 0.05);
+            try std.testing.expect(@abs(last_res.pose.eye_y - ty) < 0.05);
+            try std.testing.expect(@abs(last_res.pose.head_x - tx) < 0.05);
+            try std.testing.expect(last_res.pose.head_z >= -1.0 and last_res.pose.head_z <= 1.0);
         }
     }.property, .{});
 }

@@ -1,0 +1,64 @@
+schema: "puppet-targets/v1"
+reference_repo: "/var/home/somme/src/airi-tiny"
+created_at: "2026-12-10"
+
+targets:
+  - id: T1
+    name: "default-hiyori-and-fallback"
+    status: verified
+    requirement: "Launching puppet without --model shows Hiyori by default from any working directory, and Hiyori acts as automatic fallback whenever a requested or configured model fails to load or yields no renderable scene."
+    airi_reference:
+      - "packages/stage-ui/src/stores/modules/airi-card.ts (preset-live2d-1 Hiyori Pro)"
+    implementation_files:
+      - "src/root.zig"
+      - "src/main.zig"
+    verification:
+      - "zig build test property verifying LoadOutcome for default null, broken path, and unrenderable model fallback"
+      - "./zig-out/bin/puppet --headless-acp from /tmp without flags auto-loads Hiyori cleanly"
+      - "./zig-out/bin/puppet --model /nonexistent/broken.model3.json --headless-acp falls back to Hiyori cleanly"
+    evidence:
+      - "PuppetRuntime.loadModelWithFallback resolves CubismCore and Hiyori across cwd, exe_dir, and XDG paths and falls back to Hiyori whenever a model fails or has no renderable GPU scene"
+      - "Launched from /tmp with no flags (and stale config present) and with --model /nonexistent/broken.model3.json, both loaded Cubism Core 5.1.0 and Hiyori and emitted active talking telemetry JSON"
+
+  - id: T2
+    name: "airi-live2d-scaling-no-hardcode"
+    status: verified
+    requirement: "Match AIRI useFitModel 2x upper-half framing and dynamic display-proportional window sizing with no hard-coded screen resolution, plus live resize handling."
+    airi_reference:
+      - "packages/stage-ui-live2d/src/composables/live2d/fit-model.ts"
+      - "packages/stage-ui-live2d/src/components/scenes/live2d/Model.vue"
+      - "apps/stage-tamagotchi/src/main/windows/main/index.ts"
+    implementation_files:
+      - "src/core/settings.zig"
+      - "src/desktop/sdl3_abi.zig"
+      - "src/desktop/sdl3_app.zig"
+      - "src/main.zig"
+    verification:
+      - "zig build test property verifying computeLive2dStageTransform across 450x600, 713x950, and 3840x1260 viewports"
+      - "zig build test property verifying computeDisplayScaledWindowSize across 1280x720, 1920x1080, 3072x1728, 3840x1260, and 3840x2160 displays"
+      - "SDL3 --check-sdl3 and Wayland launch verify dynamic display bounds query and resizable window"
+    evidence:
+      - "computeLive2dStageTransform ports useFitModel 2x upper-half scaling and bottom-center anchoring directly from fit-model.ts and Model.vue"
+      - "computeDisplayScaledWindowSize derives initial size proportionally from SDL_GetDisplayUsableBounds without hard-coded display sizes, and handles SDL_EVENT_WINDOW_RESIZED / PIXEL_SIZE_CHANGED live"
+
+  - id: T3
+    name: "wayland-eye-tracking"
+    status: verified
+    requirement: "Port AIRI FocusController physics, full-range head/eye focus mapping, and ~/src/airi-tiny Wayland cursor tracking fixes (keep stage interactive on Wayland, seed cursor on MOUSE_ENTER, stop on MOUSE_LEAVE or 1000ms stillness, skip idle eyeball curve conflict)."
+    airi_reference:
+      - "apps/stage-tamagotchi/src/renderer/pages/index.vue (commit 15ce253c8 and commit 85d90ab06)"
+      - "packages/stage-ui-live2d/src/components/scenes/Live2D.vue"
+      - "packages/stage-ui-live2d/src/components/scenes/live2d/Model.vue"
+      - "pixi-live2d-display FocusController and updateFocus"
+    implementation_files:
+      - "src/live2d/eye_tracking.zig"
+      - "src/live2d/backend.zig"
+      - "src/desktop/sdl3_abi.zig"
+      - "src/desktop/sdl3_app.zig"
+    verification:
+      - "zig build test property verifying FocusController full-range eye_x/eye_y/head_x/head_y/head_z convergence"
+      - "zig build test property verifying Wayland MOUSE_LEAVE deactivation, 1000ms stillness timeout, and stage eye-center gaze projection"
+      - "Live Wayland run confirms window remains interactive and cursor focus updates gaze smoothly"
+    evidence:
+      - "FocusController physics (max_speed=40/7.5, acceleration_time=1/150, epsilon=0.01) drive ParamEyeBallX/Y, ParamAngleX/Y/Z, and ParamBodyAngleX while skipping idle ParamEyeBallX/Y motion curves"
+      - "DesktopApp keeps Wayland window interactive, seeds SDL_GetMouseState on SDL_EVENT_WINDOW_MOUSE_ENTER, polls active cursor on Wayland and global cursor elsewhere, and deactivates on MOUSE_LEAVE or 1000ms stillness"
