@@ -185,6 +185,32 @@ fn saveSettings(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
 }
 
+fn loadInitialModel(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    rt: *puppet.PuppetRuntime,
+) void {
+    const configured = rt.settings.model.modelPath();
+    if (configured.len > 0) {
+        rt.loadModelFile(io, configured) catch |err| {
+            printStderr(io, "puppet warning: failed to load model '{s}': {s}\n", .{ configured, @errorName(err) }) catch {};
+        };
+        return;
+    }
+
+    if (rt.settings.model.kind == .live2d) {
+        if (puppet.resolveDefaultLive2dModelPath(gpa, io, environ_map)) |default_path| {
+            defer gpa.free(default_path);
+            rt.loadModelFile(io, default_path) catch |err| {
+                printStderr(io, "puppet warning: failed to load default Live2D sample '{s}': {s}\n", .{ default_path, @errorName(err) }) catch {};
+            };
+        } else {
+            printStderr(io, "puppet: Live2D sample avatar not found, run 'zig build fetch-live2d' to install Hiyori and CubismCore\n", .{}) catch {};
+        }
+    }
+}
+
 fn runCheckSdl3(io: std.Io, sdl_path: ?[]const u8) !void {
     var lib = puppet.desktop.sdl3_abi.Library.openWithPath(sdl_path) catch |err| {
         try printStderr(io, "sdl3 check failed: {s}\n", .{@errorName(err)});
@@ -207,10 +233,7 @@ fn runHeadlessAcp(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0001, 1000);
     defer rt.deinit();
 
-    const model_path = rt.settings.model.modelPath();
-    if (model_path.len > 0) {
-        rt.loadModelFile(io, model_path) catch {};
-    }
+    loadInitialModel(gpa, io, environ_map, &rt);
 
     var in_buf: [65536]u8 = undefined;
     var fr = std.Io.File.stdin().readerStreaming(io, &in_buf);
@@ -343,10 +366,7 @@ fn runDesktop(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
 
-    const model_path = rt.settings.model.modelPath();
-    if (model_path.len > 0) {
-        rt.loadModelFile(io, model_path) catch {};
-    }
+    loadInitialModel(gpa, io, environ_map, &rt);
 
     var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, rt.settings, .{
         .open_settings = opts.open_settings,
@@ -375,18 +395,28 @@ fn runDesktop(
 
         if (app.save_requested) {
             app.save_requested = false;
+            var prev_path_buf: [256]u8 = undefined;
+            const prev_slice = rt.settings.model.modelPath();
+            const prev_len = @min(prev_slice.len, prev_path_buf.len);
+            @memcpy(prev_path_buf[0..prev_len], prev_slice[0..prev_len]);
+            const prev_kind = rt.settings.model.kind;
+
             rt.applySettings(app.settings);
+            const next_path = rt.settings.model.modelPath();
+            if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
+                loadInitialModel(gpa, io, environ_map, &rt);
+            }
             saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
         }
 
-        const snap = try rt.step(dt, now_ticks, .{});
+        const snap = try rt.step(dt, now_ticks, app.cursor_gaze);
         const bubble_overlay: puppet.desktop.sdl3_app.BubbleOverlay = .{
             .text = snap.bubble_text,
             .visible = snap.bubble_visible,
             .opacity = snap.bubble_opacity,
         };
 
-        const keep_running = try app.step(snap.pose, snap.emotion, null, bubble_overlay);
+        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), null, bubble_overlay);
         if (!keep_running) break;
     }
 }

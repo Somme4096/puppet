@@ -10,7 +10,7 @@
 ## Architecture
 
 - `PuppetRuntime` unifies `AppSettings`, `AcpAvatarMapper`, `CadenceGenerator`, `MagicLive2dDriver`, `Live2dAvatar`, `VrmAvatar`, `PresenceBubbleState`, and `FramePacer`.
-- `Live2dAvatar` evaluates emotions, eye tracking, spring physics, and `.model3.json`/`.motion3.json`/`.exp3.json` assets while loading `CubismCore` optionally at runtime via `std.DynLib`.
+- `Live2dAvatar` evaluates emotions, eye tracking, spring physics, and `.model3.json`/`.motion3.json`/`.exp3.json` assets, loading the `Hiyori` sample model, `PNG` textures, and `CubismCore` optionally at runtime via `std.DynLib`.
 - `VrmAvatar` parses `VRM` 0.0 and 1.0 `.glb` files, blends expressions, runs `VRMC_springBone` Verlet physics, and computes camera projection and ray-sphere hit-testing.
 - `DesktopApp` renders a transparent, borderless, always-on-top `SDL3` window with click-through hit-testing, adaptive `FramePacer` throttling (60, 20, or 0 FPS), and a bare-bone `GuiState` Settings window.
 - `ClientTransport` and `ObserverProxy` support direct `ACP` v1 and v2 stdio sessions plus transparent `NDJSON` proxy observation.
@@ -18,6 +18,7 @@
 ## Usage
 
 ```sh
+zig build fetch-live2d
 zig build
 ./zig-out/bin/puppet --settings
 ./zig-out/bin/puppet --model path/to/avatar.vrm

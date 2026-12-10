@@ -13,6 +13,52 @@ pub const desktop = @import("desktop/mod.zig");
 
 pub const version = "0.0.0";
 
+pub const default_live2d_model_candidates = [_][]const u8{
+    "assets/live2d/Hiyori/Hiyori.model3.json",
+    "assets/live2d/hiyori_pro_zh/runtime/hiyori_pro_t11.model3.json",
+};
+
+pub fn resolveDefaultLive2dModelPath(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ_map: ?*const std.process.Environ.Map,
+) ?[]u8 {
+    const cwd = std.Io.Dir.cwd();
+    for (default_live2d_model_candidates) |cand| {
+        if (cwd.access(io, cand, .{})) |_| {
+            return gpa.dupe(u8, cand) catch null;
+        } else |_| {}
+    }
+
+    if (environ_map) |env| {
+        if (env.get("XDG_DATA_HOME")) |xdg| {
+            if (xdg.len > 0) {
+                const p = std.fs.path.join(gpa, &.{ xdg, "puppet", "live2d", "Hiyori", "Hiyori.model3.json" }) catch null;
+                if (p) |path| {
+                    if (cwd.access(io, path, .{})) |_| {
+                        return path;
+                    } else |_| {
+                        gpa.free(path);
+                    }
+                }
+            }
+        }
+        if (env.get("HOME")) |home| {
+            if (home.len > 0) {
+                const p = std.fs.path.join(gpa, &.{ home, ".local", "share", "puppet", "live2d", "Hiyori", "Hiyori.model3.json" }) catch null;
+                if (p) |path| {
+                    if (cwd.access(io, path, .{})) |_| {
+                        return path;
+                    } else |_| {
+                        gpa.free(path);
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
 comptime {
     _ = core;
     _ = audio;
@@ -64,9 +110,7 @@ pub const PuppetRuntime = struct {
         l2d.applySettings(&settings);
 
         const cubism_path = settings.model.cubismLibPath();
-        if (cubism_path.len > 0) {
-            _ = l2d.tryLoadCubismCore(cubism_path);
-        }
+        _ = l2d.tryLoadCubismCore(if (cubism_path.len > 0) cubism_path else null);
 
         var vrm_av = try vrm.backend.VrmAvatar.init(gpa, settings);
         errdefer vrm_av.deinit();
@@ -114,17 +158,23 @@ pub const PuppetRuntime = struct {
     }
 
     pub fn loadModelFile(self: *PuppetRuntime, io: std.Io, path: []const u8) !void {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(64 * 1024 * 1024));
-        defer self.gpa.free(bytes);
-
         if (endsWithIgnoreCase(path, ".vrm") or endsWithIgnoreCase(path, ".glb")) {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(64 * 1024 * 1024));
+            defer self.gpa.free(bytes);
             try self.vrm_avatar.loadGlb(bytes);
             self.settings.model.kind = .vrm;
         } else {
-            try self.live2d_avatar.loadModel3Json(bytes);
+            try self.live2d_avatar.loadModelFromFile(io, path);
             self.settings.model.kind = .live2d;
         }
         self.settings.model.setModelPath(path);
+    }
+
+    pub fn live2dScene(self: *const PuppetRuntime) ?live2d.RenderScene {
+        if (self.settings.model.kind != .live2d) return null;
+        if (self.live2d_avatar.cubism_model == null) return null;
+        if (self.live2d_avatar.textures.items.len == 0) return null;
+        return self.live2d_avatar.renderScene();
     }
 
     pub fn ingestAcpLine(

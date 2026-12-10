@@ -80,6 +80,10 @@ pub const SDL_PIXELFORMAT_ARGB8888: SDL_PixelFormat = 0x16362004;
 pub const SDL_PIXELFORMAT_RGBA8888: SDL_PixelFormat = 0x16462004;
 pub const SDL_PIXELFORMAT_ABGR8888: SDL_PixelFormat = 0x16762004;
 pub const SDL_PIXELFORMAT_BGRA8888: SDL_PixelFormat = 0x16862004;
+pub const SDL_PIXELFORMAT_RGBA32: SDL_PixelFormat = if (builtin.cpu.arch.endian() == .big)
+    SDL_PIXELFORMAT_RGBA8888
+else
+    SDL_PIXELFORMAT_ABGR8888;
 
 pub const SDL_EVENT_FIRST: SDL_EventType = 0;
 pub const SDL_EVENT_QUIT: SDL_EventType = 0x100;
@@ -153,6 +157,40 @@ pub const SDL_HitTestResult = enum(c_int) {
     resize_bottom = 7,
     resize_bottomleft = 8,
     resize_left = 9,
+};
+
+pub const SDL_TextureAccess = enum(c_int) {
+    static = 0,
+    streaming = 1,
+    target = 2,
+};
+
+pub const SDL_ScaleMode = enum(c_int) {
+    invalid = -1,
+    nearest = 0,
+    linear = 1,
+    pixelart = 2,
+};
+
+pub const SDL_BlendOperation = enum(c_int) {
+    add = 0x1,
+    subtract = 0x2,
+    rev_subtract = 0x3,
+    minimum = 0x4,
+    maximum = 0x5,
+};
+
+pub const SDL_BlendFactor = enum(c_int) {
+    zero = 0x1,
+    one = 0x2,
+    src_color = 0x3,
+    one_minus_src_color = 0x4,
+    src_alpha = 0x5,
+    one_minus_src_alpha = 0x6,
+    dst_color = 0x7,
+    one_minus_dst_color = 0x8,
+    dst_alpha = 0x9,
+    one_minus_dst_alpha = 0xA,
 };
 
 pub const SDL_Point = extern struct {
@@ -377,6 +415,23 @@ pub const Symbols = struct {
     SDL_RenderDebugText: *const fn (renderer: *SDL_Renderer, x: f32, y: f32, str: [*:0]const u8) callconv(.c) bool,
     SDL_SetRenderVSync: *const fn (renderer: *SDL_Renderer, vsync: c_int) callconv(.c) bool,
     SDL_RenderPresent: *const fn (renderer: *SDL_Renderer) callconv(.c) bool,
+    SDL_CreateTexture: *const fn (renderer: *SDL_Renderer, format: SDL_PixelFormat, access: SDL_TextureAccess, w: c_int, h: c_int) callconv(.c) ?*SDL_Texture,
+    SDL_DestroyTexture: *const fn (texture: *SDL_Texture) callconv(.c) void,
+    SDL_UpdateTexture: *const fn (texture: *SDL_Texture, rect: ?*const SDL_Rect, pixels: *const anyopaque, pitch: c_int) callconv(.c) bool,
+    SDL_SetTextureBlendMode: *const fn (texture: *SDL_Texture, blendMode: SDL_BlendMode) callconv(.c) bool,
+    SDL_SetTextureScaleMode: *const fn (texture: *SDL_Texture, scaleMode: SDL_ScaleMode) callconv(.c) bool,
+    SDL_SetTextureColorModFloat: *const fn (texture: *SDL_Texture, r: f32, g: f32, b: f32) callconv(.c) bool,
+    SDL_SetTextureAlphaModFloat: *const fn (texture: *SDL_Texture, alpha: f32) callconv(.c) bool,
+    SDL_SetRenderTarget: *const fn (renderer: *SDL_Renderer, texture: ?*SDL_Texture) callconv(.c) bool,
+    SDL_RenderTexture: *const fn (renderer: *SDL_Renderer, texture: *SDL_Texture, srcrect: ?*const SDL_FRect, dstrect: ?*const SDL_FRect) callconv(.c) bool,
+    SDL_ComposeCustomBlendMode: *const fn (
+        srcColorFactor: SDL_BlendFactor,
+        dstColorFactor: SDL_BlendFactor,
+        colorOperation: SDL_BlendOperation,
+        srcAlphaFactor: SDL_BlendFactor,
+        dstAlphaFactor: SDL_BlendFactor,
+        alphaOperation: SDL_BlendOperation,
+    ) callconv(.c) SDL_BlendMode,
 };
 
 pub const GpuSymbols = struct {
@@ -518,6 +573,7 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
             try std.testing.expectEqual(@as(usize, 32), @sizeOf(SDL_TextInputEvent));
             try std.testing.expectEqual(@as(usize, 24), @offsetOf(SDL_TextInputEvent, "text"));
             try std.testing.expectEqual(@as(usize, 8), @sizeOf(SDL_Point));
+            try std.testing.expectEqual(@as(usize, 16), @sizeOf(SDL_Rect));
             try std.testing.expectEqual(@as(usize, 16), @sizeOf(SDL_FRect));
             try std.testing.expectEqual(@as(usize, 16), @sizeOf(SDL_FColor));
             try std.testing.expectEqual(@as(usize, 32), @sizeOf(SDL_Vertex));
@@ -531,6 +587,10 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_Init) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateWindow) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_RenderGeometry) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateTexture) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_UpdateTexture) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_SetRenderTarget) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_ComposeCustomBlendMode) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowHitTest) != 0);
             } else |err| switch (err) {
                 error.MissingSymbol => return err,

@@ -2,6 +2,7 @@ const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
 const gui = @import("../gui/mod.zig");
+const live2d = @import("../live2d/mod.zig");
 const abi = @import("sdl3_abi.zig");
 const frame_pacer = @import("frame_pacer.zig");
 
@@ -92,6 +93,9 @@ pub const HitTestState = struct {
         }
         const fx: f32 = @floatFromInt(x);
         const fy: f32 = @floatFromInt(y);
+        if (self.custom_mesh_only) {
+            return if (self.bounds.contains(fx, fy)) .draggable else .normal;
+        }
         if (fy <= self.head_cy + self.head_r * 0.45 or
             (fx >= self.body_cx - self.body_rx * 0.65 and fx <= self.body_cx + self.body_rx * 0.65))
         {
@@ -333,6 +337,79 @@ fn appendOval(
     }
 }
 
+pub fn projectLive2dDrawable(
+    gpa: std.mem.Allocator,
+    drawable: live2d.DrawableMesh,
+    canvas: live2d.cubism_dyn.CanvasInfo,
+    render_w: f32,
+    render_h: f32,
+    model_cfg: core.settings.ModelSettings,
+    opacity_scale: f32,
+    verts: *std.ArrayList(abi.SDL_Vertex),
+    indices: *std.ArrayList(c_int),
+    bounds_pts: ?*std.ArrayList([2]f32),
+) !void {
+    verts.clearRetainingCapacity();
+    indices.clearRetainingCapacity();
+
+    const safe_rw = if (std.math.isFinite(render_w) and render_w > 1.0) render_w else 360.0;
+    const safe_rh = if (std.math.isFinite(render_h) and render_h > 1.0) render_h else 480.0;
+    const canvas_w = @max(0.25, if (std.math.isFinite(canvas.width)) canvas.width else 1.0);
+    const canvas_h = @max(0.25, if (std.math.isFinite(canvas.height)) canvas.height else 1.4);
+    const scale_px = @min(safe_rw / canvas_w, safe_rh / canvas_h) * core.avatar.clampRange(model_cfg.scale, 0.25, 4.0);
+    const cx = safe_rw * 0.5 + core.avatar.clampRange(model_cfg.offset_x, -2.0, 2.0) * safe_rw * 0.25;
+    const cy = safe_rh * 0.485 + core.avatar.clampRange(model_cfg.offset_y, -2.0, 2.0) * safe_rh * 0.25;
+
+    const vert_count = @min(drawable.positions.len, drawable.uvs.len);
+    if (vert_count == 0 or drawable.indices.len < 3) return;
+
+    const op = core.avatar.clamp01(drawable.opacity) * core.avatar.clamp01(opacity_scale);
+    const mr = core.avatar.clampRange(drawable.multiply_color[0], 0.0, 1.0);
+    const mg = core.avatar.clampRange(drawable.multiply_color[1], 0.0, 1.0);
+    const mb = core.avatar.clampRange(drawable.multiply_color[2], 0.0, 1.0);
+    const color: abi.SDL_FColor = .{
+        .r = mr * op,
+        .g = mg * op,
+        .b = mb * op,
+        .a = op,
+    };
+
+    try verts.ensureTotalCapacity(gpa, vert_count);
+    for (0..vert_count) |i| {
+        const p = drawable.positions[i];
+        const uv = drawable.uvs[i];
+        const px = if (std.math.isFinite(p.x)) p.x else 0.0;
+        const py = if (std.math.isFinite(p.y)) p.y else 0.0;
+        const tu = if (std.math.isFinite(uv.x)) uv.x else 0.0;
+        const tv = if (std.math.isFinite(uv.y)) 1.0 - uv.y else 1.0;
+
+        const sx = cx + px * scale_px;
+        const sy = cy - py * scale_px;
+        try verts.append(gpa, .{
+            .position = .{ .x = sx, .y = sy },
+            .color = color,
+            .tex_coord = .{ .x = tu, .y = tv },
+        });
+        if (bounds_pts) |bp| {
+            try bp.append(gpa, .{ sx, sy });
+        }
+    }
+
+    const tri_len = (drawable.indices.len / 3) * 3;
+    try indices.ensureTotalCapacity(gpa, tri_len);
+    var ti: usize = 0;
+    while (ti + 2 < tri_len) : (ti += 3) {
+        const idx0 = drawable.indices[ti];
+        const idx1 = drawable.indices[ti + 1];
+        const idx2 = drawable.indices[ti + 2];
+        if (idx0 < vert_count and idx1 < vert_count and idx2 < vert_count) {
+            try indices.append(gpa, @intCast(idx0));
+            try indices.append(gpa, @intCast(idx1));
+            try indices.append(gpa, @intCast(idx2));
+        }
+    }
+}
+
 pub fn renderDrawCmds(
     lib: *const abi.Library,
     renderer: *abi.SDL_Renderer,
@@ -413,6 +490,16 @@ pub const DesktopApp = struct {
     verts: std.ArrayList(abi.SDL_Vertex) = .empty,
     indices: std.ArrayList(c_int) = .empty,
     bounds_pts: std.ArrayList([2]f32) = .empty,
+    live2d_textures: std.ArrayList(?*abi.SDL_Texture) = .empty,
+    uploaded_texture_generation: u64 = 0,
+    mask_target: ?*abi.SDL_Texture = null,
+    layer_target: ?*abi.SDL_Texture = null,
+    target_w: c_int = 0,
+    target_h: c_int = 0,
+    blend_mask_normal: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
+    blend_mask_inverted: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
+    blend_mul_premultiplied: abi.SDL_BlendMode = abi.SDL_BLENDMODE_MUL,
+    cursor_gaze: core.avatar.GazeTarget = .{},
     config: RunnerConfig,
 
     pub fn init(
@@ -447,6 +534,31 @@ pub const DesktopApp = struct {
         errdefer lib.syms.SDL_DestroyRenderer(renderer);
         _ = lib.syms.SDL_SetRenderDrawBlendMode(renderer, abi.SDL_BLENDMODE_BLEND);
 
+        const mask_normal = lib.syms.SDL_ComposeCustomBlendMode(
+            .zero,
+            .src_alpha,
+            .add,
+            .zero,
+            .src_alpha,
+            .add,
+        );
+        const mask_inverted = lib.syms.SDL_ComposeCustomBlendMode(
+            .zero,
+            .one_minus_src_alpha,
+            .add,
+            .zero,
+            .one_minus_src_alpha,
+            .add,
+        );
+        const mul_premul = lib.syms.SDL_ComposeCustomBlendMode(
+            .dst_color,
+            .one_minus_src_alpha,
+            .add,
+            .zero,
+            .one,
+            .add,
+        );
+
         const app = try gpa.create(DesktopApp);
         errdefer gpa.destroy(app);
 
@@ -463,6 +575,9 @@ pub const DesktopApp = struct {
             .avatar_window = win,
             .avatar_renderer = renderer,
             .avatar_window_id = lib.syms.SDL_GetWindowID(win),
+            .blend_mask_normal = if (mask_normal != abi.SDL_BLENDMODE_INVALID) mask_normal else abi.SDL_BLENDMODE_NONE,
+            .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
+            .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
             .config = config,
         };
 
@@ -478,6 +593,9 @@ pub const DesktopApp = struct {
 
     pub fn deinit(self: *DesktopApp) void {
         self.closeSettingsWindow();
+        self.destroyOffscreenTargets();
+        self.clearLive2dTextures();
+        self.live2d_textures.deinit(self.gpa);
         self.verts.deinit(self.gpa);
         self.indices.deinit(self.gpa);
         self.bounds_pts.deinit(self.gpa);
@@ -487,6 +605,92 @@ pub const DesktopApp = struct {
         self.lib.syms.SDL_Quit();
         self.lib.close();
         self.gpa.destroy(self);
+    }
+
+    fn clearLive2dTextures(self: *DesktopApp) void {
+        for (self.live2d_textures.items) |tex_opt| {
+            if (tex_opt) |tex| {
+                self.lib.syms.SDL_DestroyTexture(tex);
+            }
+        }
+        self.live2d_textures.clearRetainingCapacity();
+        self.uploaded_texture_generation = 0;
+    }
+
+    fn destroyOffscreenTargets(self: *DesktopApp) void {
+        if (self.mask_target) |t| {
+            self.lib.syms.SDL_DestroyTexture(t);
+            self.mask_target = null;
+        }
+        if (self.layer_target) |t| {
+            self.lib.syms.SDL_DestroyTexture(t);
+            self.layer_target = null;
+        }
+        self.target_w = 0;
+        self.target_h = 0;
+    }
+
+    fn ensureOffscreenTargets(self: *DesktopApp, w: c_int, h: c_int) bool {
+        if (w <= 0 or h <= 0) return false;
+        if (self.mask_target != null and self.layer_target != null and self.target_w == w and self.target_h == h) {
+            return true;
+        }
+        self.destroyOffscreenTargets();
+
+        const mask = self.lib.syms.SDL_CreateTexture(
+            self.avatar_renderer,
+            abi.SDL_PIXELFORMAT_RGBA32,
+            .target,
+            w,
+            h,
+        ) orelse return false;
+        const layer = self.lib.syms.SDL_CreateTexture(
+            self.avatar_renderer,
+            abi.SDL_PIXELFORMAT_RGBA32,
+            .target,
+            w,
+            h,
+        ) orelse {
+            self.lib.syms.SDL_DestroyTexture(mask);
+            return false;
+        };
+
+        _ = self.lib.syms.SDL_SetTextureScaleMode(mask, .linear);
+        _ = self.lib.syms.SDL_SetTextureScaleMode(layer, .linear);
+        self.mask_target = mask;
+        self.layer_target = layer;
+        self.target_w = w;
+        self.target_h = h;
+        return true;
+    }
+
+    fn ensureLive2dTextures(self: *DesktopApp, scene: live2d.RenderScene) !void {
+        if (self.uploaded_texture_generation == scene.texture_generation and
+            self.live2d_textures.items.len == scene.textures.len)
+        {
+            return;
+        }
+        self.clearLive2dTextures();
+        for (scene.textures) |img| {
+            if (img.width == 0 or img.height == 0 or img.pixels.len < @as(usize, img.width) * @as(usize, img.height) * 4) {
+                try self.live2d_textures.append(self.gpa, null);
+                continue;
+            }
+            const tex = self.lib.syms.SDL_CreateTexture(
+                self.avatar_renderer,
+                abi.SDL_PIXELFORMAT_RGBA32,
+                .static,
+                @intCast(img.width),
+                @intCast(img.height),
+            );
+            if (tex) |t| {
+                _ = self.lib.syms.SDL_SetTextureScaleMode(t, .linear);
+                _ = self.lib.syms.SDL_SetTextureBlendMode(t, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+                _ = self.lib.syms.SDL_UpdateTexture(t, null, img.pixels.ptr, @intCast(img.width * 4));
+            }
+            try self.live2d_textures.append(self.gpa, tex);
+        }
+        self.uploaded_texture_generation = scene.texture_generation;
     }
 
     pub fn openSettingsWindow(self: *DesktopApp) !void {
@@ -538,6 +742,7 @@ pub const DesktopApp = struct {
         self: *DesktopApp,
         pose: core.avatar.AvatarPoseOutput,
         emotion: core.avatar.Emotion,
+        live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
         bubble: BubbleOverlay,
     ) !bool {
@@ -559,7 +764,7 @@ pub const DesktopApp = struct {
         const now_ms = self.lib.syms.SDL_GetTicks();
         if (self.pacer.shouldRender(now_ms)) {
             const active_emotion = self.preview_emotion orelse emotion;
-            try self.renderAvatarFrame(pose, active_emotion, mesh, bubble);
+            try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh, bubble);
             try self.renderSettingsFrame();
             self.pacer.recordFrame(now_ms);
         } else if (self.settings_window != null) {
@@ -636,6 +841,14 @@ pub const DesktopApp = struct {
                     self.gui_state.handleEvent(&self.settings, .{
                         .mouse_move = .{ .x = ev.motion.x, .y = ev.motion.y },
                     });
+                } else if (ev.motion.windowID == self.avatar_window_id) {
+                    const w: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.width));
+                    const h: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.height));
+                    self.cursor_gaze = .{
+                        .x = core.avatar.clampRange((ev.motion.x / w) * 2.0 - 1.0, -1.0, 1.0),
+                        .y = core.avatar.clampRange(1.0 - (ev.motion.y / h) * 2.0, -1.0, 1.0),
+                        .active = true,
+                    };
                 }
             },
             abi.SDL_EVENT_MOUSE_BUTTON_DOWN => {
@@ -662,58 +875,69 @@ pub const DesktopApp = struct {
         self: *DesktopApp,
         pose: core.avatar.AvatarPoseOutput,
         emotion: core.avatar.Emotion,
+        live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
         bubble: BubbleOverlay,
     ) !void {
         _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
         _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
 
-        if (mesh) |m| {
-            if (m.vertices.len > 0) {
-                self.bounds_pts.clearRetainingCapacity();
-                for (m.vertices) |v| {
-                    try self.bounds_pts.append(self.gpa, .{ v.position.x, v.position.y });
-                }
-                const w: f32 = @floatFromInt(self.settings.window.width);
-                const h: f32 = @floatFromInt(self.settings.window.height);
-                self.hit_state = .{
-                    .width = w,
-                    .height = h,
-                    .click_through = self.settings.window.click_through,
-                    .alpha_threshold = self.settings.window.alpha_threshold,
-                    .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, w, h),
-                    .custom_mesh_only = true,
-                };
-                const idx_ptr: ?[*]const c_int = if (m.indices.len > 0) m.indices.ptr else null;
-                _ = self.lib.syms.SDL_RenderGeometry(
-                    self.avatar_renderer,
-                    null,
-                    m.vertices.ptr,
-                    @intCast(m.vertices.len),
-                    idx_ptr,
-                    @intCast(m.indices.len),
-                );
+        var rendered_live2d = false;
+        if (live2d_scene) |scene| {
+            if (scene.using_cubism_core and scene.drawables.len > 0 and scene.textures.len > 0) {
+                try self.renderLive2dScene(scene);
+                rendered_live2d = true;
             }
-        } else {
-            self.hit_state = try buildFallbackPuppetGeometry(
-                self.gpa,
-                pose,
-                emotion,
-                self.settings.window,
-                self.settings.model,
-                &self.verts,
-                &self.indices,
-                &self.bounds_pts,
-            );
-            if (self.verts.items.len > 0) {
-                _ = self.lib.syms.SDL_RenderGeometry(
-                    self.avatar_renderer,
-                    null,
-                    self.verts.items.ptr,
-                    @intCast(self.verts.items.len),
-                    self.indices.items.ptr,
-                    @intCast(self.indices.items.len),
+        }
+
+        if (!rendered_live2d) {
+            if (mesh) |m| {
+                if (m.vertices.len > 0) {
+                    self.bounds_pts.clearRetainingCapacity();
+                    for (m.vertices) |v| {
+                        try self.bounds_pts.append(self.gpa, .{ v.position.x, v.position.y });
+                    }
+                    const w: f32 = @floatFromInt(self.settings.window.width);
+                    const h: f32 = @floatFromInt(self.settings.window.height);
+                    self.hit_state = .{
+                        .width = w,
+                        .height = h,
+                        .click_through = self.settings.window.click_through,
+                        .alpha_threshold = self.settings.window.alpha_threshold,
+                        .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, w, h),
+                        .custom_mesh_only = true,
+                    };
+                    const idx_ptr: ?[*]const c_int = if (m.indices.len > 0) m.indices.ptr else null;
+                    _ = self.lib.syms.SDL_RenderGeometry(
+                        self.avatar_renderer,
+                        null,
+                        m.vertices.ptr,
+                        @intCast(m.vertices.len),
+                        idx_ptr,
+                        @intCast(m.indices.len),
+                    );
+                }
+            } else {
+                self.hit_state = try buildFallbackPuppetGeometry(
+                    self.gpa,
+                    pose,
+                    emotion,
+                    self.settings.window,
+                    self.settings.model,
+                    &self.verts,
+                    &self.indices,
+                    &self.bounds_pts,
                 );
+                if (self.verts.items.len > 0) {
+                    _ = self.lib.syms.SDL_RenderGeometry(
+                        self.avatar_renderer,
+                        null,
+                        self.verts.items.ptr,
+                        @intCast(self.verts.items.len),
+                        self.indices.items.ptr,
+                        @intCast(self.indices.items.len),
+                    );
+                }
             }
         }
 
@@ -721,6 +945,152 @@ pub const DesktopApp = struct {
             self.renderPresenceBubble(bubble);
         }
         _ = self.lib.syms.SDL_RenderPresent(self.avatar_renderer);
+    }
+
+    fn renderLive2dScene(self: *DesktopApp, scene: live2d.RenderScene) !void {
+        try self.ensureLive2dTextures(scene);
+
+        var out_w_i: c_int = @intCast(self.settings.window.width);
+        var out_h_i: c_int = @intCast(self.settings.window.height);
+        if (!self.lib.syms.SDL_GetRenderOutputSize(self.avatar_renderer, &out_w_i, &out_h_i) or out_w_i <= 0 or out_h_i <= 0) {
+            out_w_i = @intCast(@max(@as(u32, 160), self.settings.window.width));
+            out_h_i = @intCast(@max(@as(u32, 160), self.settings.window.height));
+        }
+        const render_w: f32 = @floatFromInt(out_w_i);
+        const render_h: f32 = @floatFromInt(out_h_i);
+        const win_w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
+        const win_h: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.height));
+
+        const has_targets = self.ensureOffscreenTargets(out_w_i, out_h_i);
+        self.bounds_pts.clearRetainingCapacity();
+
+        for (scene.drawables) |drawable| {
+            if (drawable.texture_index >= self.live2d_textures.items.len) continue;
+            const tex = self.live2d_textures.items[drawable.texture_index] orelse continue;
+
+            const dst_blend: abi.SDL_BlendMode = switch (drawable.blend_mode) {
+                .normal => abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED,
+                .additive => abi.SDL_BLENDMODE_ADD_PREMULTIPLIED,
+                .multiplicative => self.blend_mul_premultiplied,
+            };
+
+            if (drawable.masks.len > 0 and has_targets and self.mask_target != null and self.layer_target != null) {
+                const mask_target = self.mask_target.?;
+                const layer_target = self.layer_target.?;
+
+                _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, mask_target);
+                _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
+                _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
+
+                for (drawable.masks) |mask_raw| {
+                    if (mask_raw < 0) continue;
+                    const mask_idx: usize = @intCast(mask_raw);
+                    if (mask_idx >= scene.all_drawables.len) continue;
+                    var mask_d = scene.all_drawables[mask_idx];
+                    if (mask_d.texture_index >= self.live2d_textures.items.len) continue;
+                    const mtex = self.live2d_textures.items[mask_d.texture_index] orelse continue;
+                    mask_d.opacity = 1.0;
+                    mask_d.multiply_color = .{ 1.0, 1.0, 1.0, 1.0 };
+                    _ = self.lib.syms.SDL_SetTextureBlendMode(mtex, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+                    try projectLive2dDrawable(
+                        self.gpa,
+                        mask_d,
+                        scene.canvas,
+                        render_w,
+                        render_h,
+                        self.settings.model,
+                        1.0,
+                        &self.verts,
+                        &self.indices,
+                        null,
+                    );
+                    if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
+                        _ = self.lib.syms.SDL_RenderGeometry(
+                            self.avatar_renderer,
+                            mtex,
+                            self.verts.items.ptr,
+                            @intCast(self.verts.items.len),
+                            self.indices.items.ptr,
+                            @intCast(self.indices.items.len),
+                        );
+                    }
+                }
+
+                _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, layer_target);
+                _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
+                _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
+                _ = self.lib.syms.SDL_SetTextureBlendMode(tex, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+                try projectLive2dDrawable(
+                    self.gpa,
+                    drawable,
+                    scene.canvas,
+                    render_w,
+                    render_h,
+                    self.settings.model,
+                    1.0,
+                    &self.verts,
+                    &self.indices,
+                    &self.bounds_pts,
+                );
+                if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
+                    _ = self.lib.syms.SDL_RenderGeometry(
+                        self.avatar_renderer,
+                        tex,
+                        self.verts.items.ptr,
+                        @intCast(self.verts.items.len),
+                        self.indices.items.ptr,
+                        @intCast(self.indices.items.len),
+                    );
+                }
+
+                const mask_blend = if (drawable.is_inverted_mask) self.blend_mask_inverted else self.blend_mask_normal;
+                _ = self.lib.syms.SDL_SetTextureBlendMode(mask_target, mask_blend);
+                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, mask_target, null, null);
+
+                _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, null);
+                _ = self.lib.syms.SDL_SetTextureBlendMode(layer_target, dst_blend);
+                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, layer_target, null, null);
+            } else {
+                _ = self.lib.syms.SDL_SetTextureBlendMode(tex, dst_blend);
+                try projectLive2dDrawable(
+                    self.gpa,
+                    drawable,
+                    scene.canvas,
+                    render_w,
+                    render_h,
+                    self.settings.model,
+                    1.0,
+                    &self.verts,
+                    &self.indices,
+                    &self.bounds_pts,
+                );
+                if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
+                    _ = self.lib.syms.SDL_RenderGeometry(
+                        self.avatar_renderer,
+                        tex,
+                        self.verts.items.ptr,
+                        @intCast(self.verts.items.len),
+                        self.indices.items.ptr,
+                        @intCast(self.indices.items.len),
+                    );
+                }
+            }
+        }
+
+        const scale_to_win_x = win_w / render_w;
+        const scale_to_win_y = win_h / render_h;
+        for (self.bounds_pts.items) |*pt| {
+            pt[0] *= scale_to_win_x;
+            pt[1] *= scale_to_win_y;
+        }
+        self.hit_state = .{
+            .width = win_w,
+            .height = win_h,
+            .click_through = self.settings.window.click_through,
+            .alpha_threshold = self.settings.window.alpha_threshold,
+            .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, win_w, win_h),
+            .custom_mesh_only = true,
+        };
     }
 
     fn renderPresenceBubble(self: *DesktopApp, bubble: BubbleOverlay) void {
@@ -826,6 +1196,69 @@ test "fallback puppet geometry and hit test produce finite bounds and valid tria
             if (win_cfg.click_through) {
                 try std.testing.expectEqual(abi.SDL_HitTestResult.normal, hit.classifyHitTest(180, 156));
             }
+        }
+    }.property, .{});
+}
+
+test "projectLive2dDrawable flips Y and UVs and produces premultiplied finite vertex data" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const y_top = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, 10, 80))) / 100.0;
+            const y_bot = -y_top;
+            const op = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 10, 100))) / 100.0;
+            const v_uv = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 100))) / 100.0;
+
+            const positions = [_]live2d.backend.Vec2{
+                .{ .x = -0.1, .y = y_top },
+                .{ .x = 0.1, .y = y_top },
+                .{ .x = 0.0, .y = y_bot },
+            };
+            const uvs = [_]live2d.backend.Vec2{
+                .{ .x = 0.25, .y = v_uv },
+                .{ .x = 0.75, .y = v_uv },
+                .{ .x = 0.50, .y = 0.0 },
+            };
+            const tri_idx = [_]u16{ 0, 1, 2 };
+            const mesh: live2d.DrawableMesh = .{
+                .drawable_index = 0,
+                .texture_index = 0,
+                .render_order = 1,
+                .opacity = op,
+                .multiply_color = .{ 0.8, 0.9, 1.0, 1.0 },
+                .positions = &positions,
+                .uvs = &uvs,
+                .indices = &tri_idx,
+            };
+
+            var verts: std.ArrayList(abi.SDL_Vertex) = .empty;
+            defer verts.deinit(gpa);
+            var indices: std.ArrayList(c_int) = .empty;
+            defer indices.deinit(gpa);
+            var pts: std.ArrayList([2]f32) = .empty;
+            defer pts.deinit(gpa);
+
+            try projectLive2dDrawable(
+                gpa,
+                mesh,
+                .{ .width = 1.0, .height = 1.4, .pixels_per_unit = 1000.0 },
+                360.0,
+                480.0,
+                .{},
+                0.9,
+                &verts,
+                &indices,
+                &pts,
+            );
+
+            try std.testing.expectEqual(@as(usize, 3), verts.items.len);
+            try std.testing.expectEqual(@as(usize, 3), indices.items.len);
+            try std.testing.expectEqual(@as(usize, 3), pts.items.len);
+            try std.testing.expect(verts.items[0].position.y < verts.items[2].position.y);
+            try std.testing.expectApproxEqAbs(1.0 - v_uv, verts.items[0].tex_coord.y, 1e-5);
+            try std.testing.expect(verts.items[0].color.r <= verts.items[0].color.a + 1e-5);
+            try std.testing.expect(verts.items[0].color.g <= verts.items[0].color.a + 1e-5);
+            try std.testing.expect(verts.items[0].color.b <= verts.items[0].color.a + 1e-5);
         }
     }.property, .{});
 }
