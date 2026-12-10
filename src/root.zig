@@ -11,6 +11,7 @@ pub const stream = @import("stream/mod.zig");
 pub const acp = @import("acp/mod.zig");
 pub const gui = @import("gui/mod.zig");
 pub const desktop = @import("desktop/mod.zig");
+pub const web = @import("web/mod.zig");
 
 pub const version = "0.0.0";
 
@@ -119,6 +120,7 @@ comptime {
     _ = acp;
     _ = gui;
     _ = desktop;
+    _ = web;
 }
 
 pub const RuntimeSnapshot = struct {
@@ -188,6 +190,10 @@ pub const PuppetRuntime = struct {
         self.vrm_avatar.deinit();
         self.live2d_avatar.deinit();
         self.acp_proxy.deinit(self.gpa);
+    }
+
+    pub fn setPreviewEmotion(self: *PuppetRuntime, emotion: core.avatar.Emotion) void {
+        self.acp_proxy.avatar_mapper.emotion = emotion;
     }
 
     pub fn applySettings(self: *PuppetRuntime, next: core.settings.AppSettings) void {

@@ -2,7 +2,7 @@ const std = @import("std");
 const prop = @import("prop");
 const gui = @import("../gui/mod.zig");
 
-pub const Rect = gui.barebone.Rect;
+pub const Rect = gui.Rect;
 
 pub const ButtonId = enum {
     expand,

@@ -43,7 +43,6 @@ pub const RunnerConfig = struct {
     auto_size_window: bool = true,
     sdl_path: ?[]const u8 = null,
     window_title: [:0]const u8 = "Puppet",
-    settings_title: [:0]const u8 = "Puppet Settings",
 };
 
 pub const HitTestState = struct {
@@ -61,9 +60,9 @@ pub const HitTestState = struct {
     body_ry: f32 = 110.0,
     custom_mesh_only: bool = false,
     borderless: bool = true,
-    island_drag_rect: gui.barebone.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
-    island_main_rect: gui.barebone.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
-    island_drawer_rect: ?gui.barebone.Rect = null,
+    island_drag_rect: gui.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
+    island_main_rect: gui.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
+    island_drawer_rect: ?gui.Rect = null,
     resize_border_px: f32 = 8.0,
 
     pub fn sampleAlpha(self: *const HitTestState, x: f32, y: f32) f32 {
@@ -573,37 +572,13 @@ pub fn projectLive2dDrawable(
     }
 }
 
-pub fn renderDrawCmds(
-    lib: *const abi.Library,
-    renderer: *abi.SDL_Renderer,
-    cmds: []const gui.barebone.DrawCmd,
-) void {
-    for (cmds) |cmd| {
-        switch (cmd) {
-            .fill_rect => |r| {
-                _ = lib.syms.SDL_SetRenderDrawColor(renderer, r.color.r, r.color.g, r.color.b, r.color.a);
-                const rect: abi.SDL_FRect = .{ .x = r.rect.x, .y = r.rect.y, .w = r.rect.w, .h = r.rect.h };
-                _ = lib.syms.SDL_RenderFillRect(renderer, &rect);
-            },
-            .stroke_rect => |r| {
-                _ = lib.syms.SDL_SetRenderDrawColor(renderer, r.color.r, r.color.g, r.color.b, r.color.a);
-                const rect: abi.SDL_FRect = .{ .x = r.rect.x, .y = r.rect.y, .w = r.rect.w, .h = r.rect.h };
-                _ = lib.syms.SDL_RenderRect(renderer, &rect);
-            },
-            .text => |t| {
-                renderBitmapText(lib, renderer, t.x, t.y, t.scale, t.color, t.text);
-            },
-        }
-    }
-}
-
 pub fn renderBitmapText(
     lib: *const abi.Library,
     renderer: *abi.SDL_Renderer,
     x: f32,
     y: f32,
     scale: f32,
-    color: gui.barebone.Color,
+    color: gui.Color,
     text: []const u8,
 ) void {
     const sc = if (std.math.isFinite(scale) and scale > 0.0) scale else 1.0;
@@ -638,17 +613,13 @@ pub const DesktopApp = struct {
     lib: abi.Library,
     settings: core.settings.AppSettings,
     pacer: frame_pacer.FramePacer,
-    gui_state: gui.barebone.GuiState,
     hit_state: HitTestState = .{},
     gpu_probe: GpuProbeInfo = .{},
     avatar_window: *abi.SDL_Window,
     avatar_renderer: *abi.SDL_Renderer,
     avatar_window_id: abi.SDL_WindowID,
-    settings_window: ?*abi.SDL_Window = null,
-    settings_renderer: ?*abi.SDL_Renderer = null,
-    settings_window_id: abi.SDL_WindowID = 0,
     running: bool = true,
-    save_requested: bool = false,
+    open_settings_requested: bool = false,
     preview_emotion: ?core.avatar.Emotion = null,
     verts: std.ArrayList(abi.SDL_Vertex) = .empty,
     indices: std.ArrayList(c_int) = .empty,
@@ -766,10 +737,10 @@ pub const DesktopApp = struct {
                 frame_pacer.Config.fromSettings(settings.performance),
                 now_ms,
             ),
-            .gui_state = gui.barebone.GuiState.init(gpa),
             .avatar_window = win,
             .avatar_renderer = renderer,
             .avatar_window_id = lib.syms.SDL_GetWindowID(win),
+            .open_settings_requested = config.open_settings,
             .blend_mask_normal = if (mask_normal != abi.SDL_BLENDMODE_INVALID) mask_normal else abi.SDL_BLENDMODE_NONE,
             .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
             .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
@@ -785,14 +756,10 @@ pub const DesktopApp = struct {
         if (config.enable_gpu_probe) {
             app.gpu_probe = probeGpu(&app.lib);
         }
-        if (config.open_settings) {
-            app.openSettingsWindow() catch {};
-        }
         return app;
     }
 
     pub fn deinit(self: *DesktopApp) void {
-        self.closeSettingsWindow();
         self.destroyOffscreenTargets();
         self.clearLive2dTextures();
         self.live2d_textures.deinit(self.gpa);
@@ -800,7 +767,6 @@ pub const DesktopApp = struct {
         self.verts.deinit(self.gpa);
         self.indices.deinit(self.gpa);
         self.bounds_pts.deinit(self.gpa);
-        self.gui_state.deinit();
         self.lib.syms.SDL_DestroyRenderer(self.avatar_renderer);
         self.lib.syms.SDL_DestroyWindow(self.avatar_window);
         self.lib.syms.SDL_Quit();
@@ -894,51 +860,6 @@ pub const DesktopApp = struct {
         self.uploaded_texture_generation = scene.texture_generation;
     }
 
-    pub fn openSettingsWindow(self: *DesktopApp) !void {
-        if (self.settings_window != null) {
-            _ = self.lib.syms.SDL_ShowWindow(self.settings_window.?);
-            _ = self.lib.syms.SDL_RaiseWindow(self.settings_window.?);
-            return;
-        }
-        const sw = self.lib.syms.SDL_CreateWindow(
-            self.config.settings_title,
-            480,
-            560,
-            abi.SDL_WINDOW_RESIZABLE | abi.SDL_WINDOW_HIGH_PIXEL_DENSITY,
-        ) orelse return error.SdlCreateWindowFailed;
-        errdefer self.lib.syms.SDL_DestroyWindow(sw);
-
-        const sr = self.lib.syms.SDL_CreateRenderer(sw, null) orelse return error.SdlCreateRendererFailed;
-        _ = self.lib.syms.SDL_SetRenderDrawBlendMode(sr, abi.SDL_BLENDMODE_BLEND);
-        _ = self.lib.syms.SDL_StartTextInput(sw);
-
-        self.settings_window = sw;
-        self.settings_renderer = sr;
-        self.settings_window_id = self.lib.syms.SDL_GetWindowID(sw);
-        self.gui_state.setPanelSize(480.0, 560.0);
-    }
-
-    pub fn closeSettingsWindow(self: *DesktopApp) void {
-        if (self.settings_window) |sw| {
-            _ = self.lib.syms.SDL_StopTextInput(sw);
-            if (self.settings_renderer) |sr| {
-                self.lib.syms.SDL_DestroyRenderer(sr);
-            }
-            self.lib.syms.SDL_DestroyWindow(sw);
-        }
-        self.settings_window = null;
-        self.settings_renderer = null;
-        self.settings_window_id = 0;
-    }
-
-    pub fn toggleSettingsWindow(self: *DesktopApp) void {
-        if (self.settings_window != null) {
-            self.closeSettingsWindow();
-        } else {
-            self.openSettingsWindow() catch {};
-        }
-    }
-
     pub fn step(
         self: *DesktopApp,
         pose: core.avatar.AvatarPoseOutput,
@@ -985,10 +906,7 @@ pub const DesktopApp = struct {
         if (self.pacer.shouldRender(now_ms)) {
             const active_emotion = self.preview_emotion orelse emotion;
             try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh, bubble);
-            try self.renderSettingsFrame();
             self.pacer.recordFrame(now_ms);
-        } else if (self.settings_window != null) {
-            try self.renderSettingsFrame();
         }
         return self.running;
     }
@@ -1008,7 +926,7 @@ pub const DesktopApp = struct {
     fn executeControlsAction(self: *DesktopApp, action: controls_island.Action) void {
         switch (action) {
             .none => {},
-            .toggle_settings => self.toggleSettingsWindow(),
+            .toggle_settings => self.open_settings_requested = true,
             .toggle_pin => {
                 self.settings.window.always_on_top = !self.settings.window.always_on_top;
                 self.applySettingsSync();
@@ -1096,11 +1014,7 @@ pub const DesktopApp = struct {
                 self.running = false;
             },
             abi.SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
-                if (self.settings_window != null and ev.window.windowID == self.settings_window_id) {
-                    self.closeSettingsWindow();
-                } else {
-                    self.running = false;
-                }
+                self.running = false;
             },
             abi.SDL_EVENT_WINDOW_MINIMIZED => {
                 if (ev.window.windowID == self.avatar_window_id) {
@@ -1142,11 +1056,7 @@ pub const DesktopApp = struct {
                 }
             },
             abi.SDL_EVENT_WINDOW_RESIZED, abi.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
-                if (self.settings_window != null and ev.window.windowID == self.settings_window_id) {
-                    if (ev.type == abi.SDL_EVENT_WINDOW_RESIZED) {
-                        self.gui_state.setPanelSize(@floatFromInt(ev.window.data1), @floatFromInt(ev.window.data2));
-                    }
-                } else if (ev.window.windowID == self.avatar_window_id) {
+                if (ev.window.windowID == self.avatar_window_id) {
                     var ww: c_int = 0;
                     var wh: c_int = 0;
                     if (self.lib.syms.SDL_GetWindowSize(self.avatar_window, &ww, &wh) and ww > 0 and wh > 0) {
@@ -1162,38 +1072,18 @@ pub const DesktopApp = struct {
             },
             abi.SDL_EVENT_KEY_DOWN => {
                 self.pacer.markActivity(now_ms);
-                if (self.settings_window != null and ev.key.windowID == self.settings_window_id) {
-                    const mapped = mapSdlKey(ev.key.key);
-                    if (mapped != .none) {
-                        self.gui_state.handleEvent(&self.settings, .{ .key_down = mapped });
-                    } else if (ev.key.key == abi.SDLK_S and self.gui_state.focused_field == .none) {
-                        self.closeSettingsWindow();
-                    } else if (ev.key.key == abi.SDLK_ESCAPE and self.gui_state.focused_field == .none) {
-                        self.closeSettingsWindow();
-                    }
-                } else {
-                    if (ev.key.key == abi.SDLK_S) {
-                        self.toggleSettingsWindow();
-                    } else if (ev.key.key == abi.SDLK_ESCAPE) {
-                        self.running = false;
-                    }
+                if (ev.key.key == abi.SDLK_S) {
+                    self.open_settings_requested = true;
+                } else if (ev.key.key == abi.SDLK_ESCAPE) {
+                    self.running = false;
                 }
             },
             abi.SDL_EVENT_TEXT_INPUT => {
                 self.pacer.markActivity(now_ms);
-                if (self.settings_window != null and ev.text.windowID == self.settings_window_id) {
-                    if (ev.text.text) |c_str| {
-                        self.gui_state.handleEvent(&self.settings, .{ .text_input = std.mem.span(c_str) });
-                    }
-                }
             },
             abi.SDL_EVENT_MOUSE_MOTION => {
                 self.pacer.markActivity(now_ms);
-                if (self.settings_window != null and ev.motion.windowID == self.settings_window_id) {
-                    self.gui_state.handleEvent(&self.settings, .{
-                        .mouse_move = .{ .x = ev.motion.x, .y = ev.motion.y },
-                    });
-                } else if (ev.motion.windowID == self.avatar_window_id) {
+                if (ev.motion.windowID == self.avatar_window_id) {
                     self.cursor_inside_window = true;
                     self.last_cursor_x = ev.motion.x;
                     self.last_cursor_y = ev.motion.y;
@@ -1215,11 +1105,7 @@ pub const DesktopApp = struct {
             },
             abi.SDL_EVENT_MOUSE_BUTTON_DOWN => {
                 self.pacer.markActivity(now_ms);
-                if (self.settings_window != null and ev.button.windowID == self.settings_window_id) {
-                    self.gui_state.handleEvent(&self.settings, .{
-                        .mouse_down = .{ .x = ev.button.x, .y = ev.button.y, .button = ev.button.button },
-                    });
-                } else if (ev.button.windowID == self.avatar_window_id) {
+                if (ev.button.windowID == self.avatar_window_id) {
                     self.cursor_inside_window = true;
                     self.last_cursor_x = ev.button.x;
                     self.last_cursor_y = ev.button.y;
@@ -1240,11 +1126,7 @@ pub const DesktopApp = struct {
             },
             abi.SDL_EVENT_MOUSE_BUTTON_UP => {
                 self.pacer.markActivity(now_ms);
-                if (self.settings_window != null and ev.button.windowID == self.settings_window_id) {
-                    self.gui_state.handleEvent(&self.settings, .{
-                        .mouse_up = .{ .x = ev.button.x, .y = ev.button.y, .button = ev.button.button },
-                    });
-                } else if (ev.button.windowID == self.avatar_window_id) {
+                if (ev.button.windowID == self.avatar_window_id) {
                     self.cursor_inside_window = true;
                     self.last_cursor_x = ev.button.x;
                     self.last_cursor_y = ev.button.y;
@@ -1606,7 +1488,7 @@ pub const DesktopApp = struct {
                 else => false,
             };
 
-            const btn_col: gui.barebone.Color = if (id == .close and (hovered or pressed))
+            const btn_col: gui.Color = if (id == .close and (hovered or pressed))
                 .{ .r = 184, .g = 58, .b = 64, .a = @intFromFloat(@round(alpha_f * 230.0)) }
             else if (pressed)
                 .{ .r = 86, .g = 156, .b = 214, .a = @intFromFloat(@round(alpha_f * 225.0)) }
@@ -1626,7 +1508,7 @@ pub const DesktopApp = struct {
                 _ = self.lib.syms.SDL_RenderRect(self.avatar_renderer, &br);
             }
 
-            const fg: gui.barebone.Color = .{
+            const fg: gui.Color = .{
                 .r = if (is_active and !hovered) 170 else 236,
                 .g = if (is_active and !hovered) 220 else 240,
                 .b = 248,
@@ -1681,27 +1563,7 @@ pub const DesktopApp = struct {
         }
     }
 
-    fn renderSettingsFrame(self: *DesktopApp) !void {
-        const sr = self.settings_renderer orelse return;
-        const res = try self.gui_state.frame(&self.settings);
-        self.applySettingsSync();
-        if (res.preview_emotion) |emo| {
-            self.preview_emotion = emo;
-        }
-        if (res.action == .save) {
-            self.save_requested = true;
-        }
-        if (res.action == .close) {
-            self.closeSettingsWindow();
-            return;
-        }
-        _ = self.lib.syms.SDL_SetRenderDrawColor(sr, 24, 26, 32, 255);
-        _ = self.lib.syms.SDL_RenderClear(sr);
-        renderDrawCmds(&self.lib, sr, res.cmds);
-        _ = self.lib.syms.SDL_RenderPresent(sr);
-    }
-
-    fn applySettingsSync(self: *DesktopApp) void {
+    pub fn applySettingsSync(self: *DesktopApp) void {
         self.settings.sanitize();
         self.pacer.updateConfig(frame_pacer.Config.fromSettings(self.settings.performance));
         _ = self.lib.syms.SDL_SetWindowAlwaysOnTop(self.avatar_window, self.settings.window.always_on_top);
@@ -1721,7 +1583,7 @@ pub const DesktopApp = struct {
     }
 };
 
-fn scaleFRect(r: gui.barebone.Rect, sx: f32, sy: f32) abi.SDL_FRect {
+fn scaleFRect(r: gui.Rect, sx: f32, sy: f32) abi.SDL_FRect {
     return .{
         .x = r.x * sx,
         .y = r.y * sy,
@@ -1761,7 +1623,7 @@ fn drawControlButtonIcon(
     renderer: *abi.SDL_Renderer,
     id: controls_island.ButtonId,
     rect: abi.SDL_FRect,
-    color: gui.barebone.Color,
+    color: gui.Color,
     expanded: bool,
     is_active: bool,
 ) void {
@@ -1844,19 +1706,6 @@ fn drawControlButtonIcon(
             drawThickLine(lib, renderer, cx - r * 0.75, cy + r * 0.75, cx + r * 0.75, cy - r * 0.75);
         },
     }
-}
-
-fn mapSdlKey(key: abi.SDL_Keycode) gui.barebone.Key {
-    return switch (key) {
-        abi.SDLK_BACKSPACE => .backspace,
-        abi.SDLK_DELETE => .delete,
-        abi.SDLK_ESCAPE => .escape,
-        abi.SDLK_RETURN => .enter,
-        abi.SDLK_TAB => .tab,
-        abi.SDLK_LEFT => .left,
-        abi.SDLK_RIGHT => .right,
-        else => .none,
-    };
 }
 
 test "fallback puppet geometry and hit test produce finite bounds and valid triangles" {

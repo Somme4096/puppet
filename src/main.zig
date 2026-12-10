@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const puppet = @import("puppet");
 const prop = @import("prop");
@@ -14,6 +15,8 @@ pub const Mode = enum {
 pub const CliOptions = struct {
     mode: Mode = .desktop,
     open_settings: bool = false,
+    config_port: u16 = 4173,
+    config_port_explicit: bool = false,
     model_path: ?[]const u8 = null,
     cubism_lib_path: ?[]const u8 = null,
     config_path: ?[]const u8 = null,
@@ -40,6 +43,11 @@ pub const CliOptions = struct {
                 opts.mode = .headless_acp;
             } else if (std.mem.eql(u8, arg, "--settings")) {
                 opts.open_settings = true;
+            } else if (std.mem.eql(u8, arg, "--config-port")) {
+                i += 1;
+                if (i >= args.len) return error.MissingFlagValue;
+                opts.config_port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidConfigPort;
+                opts.config_port_explicit = true;
             } else if (std.mem.eql(u8, arg, "--model")) {
                 i += 1;
                 if (i >= args.len) return error.MissingFlagValue;
@@ -118,7 +126,8 @@ fn printUsage(io: std.Io) !void {
         \\       puppet proxy -- <agent-cmd> [args...]
         \\
         \\Options:
-        \\  --settings          Open the bare-bone Settings GUI window at startup
+        \\  --settings          Open the web configuration UI in your browser at startup
+        \\  --config-port <n>   Port for the local web configuration server (default 4173)
         \\  --model <path>      Load a .model3.json (Live2D) or .vrm/.glb (VRM) model
         \\  --cubism-lib <path> Path to optional Live2DCubismCore shared library
         \\  --config <path>     Override persisted settings JSON path
@@ -130,6 +139,23 @@ fn printUsage(io: std.Io) !void {
         \\  -h, --help          Show this help message
         \\
     , .{});
+}
+
+fn openBrowserUrl(io: std.Io, port: u16) void {
+    var url_buf: [64]u8 = undefined;
+    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port}) catch return;
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{ "open", url },
+        .windows => &.{ "cmd", "/c", "start", "", url },
+        else => &.{ "xdg-open", url },
+    };
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return;
+    child.id = null;
 }
 
 fn loadSettings(
@@ -194,7 +220,7 @@ fn loadInitialModel(
     environ_map: *const std.process.Environ.Map,
     rt: *puppet.PuppetRuntime,
     explicit_model: ?[]const u8,
-) void {
+) puppet.LoadOutcome {
     var req_buf: [puppet.core.settings.path_capacity]u8 = undefined;
     const req: ?[]const u8 = if (explicit_model) |m| blk: {
         const len = @min(m.len, req_buf.len);
@@ -218,6 +244,7 @@ fn loadInitialModel(
             printStderr(io, "puppet: Live2D sample avatar not found, run 'zig build fetch-live2d' to install Hiyori and CubismCore\n", .{}) catch {};
         },
     }
+    return outcome;
 }
 
 fn runCheckSdl3(io: std.Io, sdl_path: ?[]const u8) !void {
@@ -242,7 +269,7 @@ fn runHeadlessAcp(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0001, 1000);
     defer rt.deinit();
 
-    loadInitialModel(io, environ_map, &rt, opts.model_path);
+    _ = loadInitialModel(io, environ_map, &rt, opts.model_path);
 
     var in_buf: [65536]u8 = undefined;
     var fr = std.Io.File.stdin().readerStreaming(io, &in_buf);
@@ -394,7 +421,7 @@ fn runDesktop(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
 
-    loadInitialModel(io, environ_map, &rt, opts.model_path);
+    var load_outcome = loadInitialModel(io, environ_map, &rt, opts.model_path);
 
     const is_default_size = (loaded.settings.window.width == 360 and loaded.settings.window.height == 480) or
         (loaded.settings.window.width == 450 and loaded.settings.window.height == 600) or
@@ -406,6 +433,23 @@ fn runDesktop(
     });
     defer app.deinit();
     rt.applySettings(app.settings);
+
+    var config_bridge = puppet.web.ConfigBridge.init(rt.settings, loaded.path);
+    config_bridge.updateStatus(io, .{
+        .fps = @floatFromInt(rt.settings.performance.active_fps),
+        .target_fps = rt.settings.performance.active_fps,
+        .emotion = rt.acp_proxy.avatar_mapper.emotion,
+        .activity = rt.acp_proxy.avatar_mapper.activity,
+        .model_kind = rt.settings.model.kind,
+        .model_path = rt.settings.model.modelPath(),
+        .load_outcome = @tagName(load_outcome),
+    });
+
+    const config_server = try puppet.web.ConfigServer.start(gpa, io, &config_bridge, .{
+        .port = opts.config_port,
+        .fallback_ephemeral = !opts.config_port_explicit,
+    });
+    defer config_server.deinit();
 
     var acp_inbox: puppet.acp.transport.AcpLineInbox = .{};
     defer acp_inbox.deinit(gpa);
@@ -443,8 +487,14 @@ fn runDesktop(
         drained_lines.deinit(gpa);
     }
 
+    var smoothed_fps: f32 = 0.0;
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
     while (app.running) {
+        if (app.open_settings_requested) {
+            app.open_settings_requested = false;
+            openBrowserUrl(io, config_server.port);
+        }
+
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
         prev_ticks = now_ticks;
@@ -473,27 +523,58 @@ fn runDesktop(
         }
         app.pointer_events.clearRetainingCapacity();
 
-        if (app.save_requested) {
-            app.save_requested = false;
-            var prev_path_buf: [256]u8 = undefined;
+        if (config_bridge.takePendingUpdate(io)) |pending| {
+            var prev_path_buf: [puppet.core.settings.path_capacity]u8 = undefined;
             const prev_slice = rt.settings.model.modelPath();
             const prev_len = @min(prev_slice.len, prev_path_buf.len);
             @memcpy(prev_path_buf[0..prev_len], prev_slice[0..prev_len]);
             const prev_kind = rt.settings.model.kind;
 
-            rt.applySettings(app.settings);
+            rt.applySettings(pending.settings);
+            app.settings = rt.settings;
+            app.applySettingsSync();
             app.settings_changed = false;
+
             const next_path = rt.settings.model.modelPath();
             if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
-                loadInitialModel(io, environ_map, &rt, if (next_path.len > 0) next_path else null);
+                load_outcome = loadInitialModel(io, environ_map, &rt, if (next_path.len > 0) next_path else null);
+                app.settings = rt.settings;
             }
-            saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
+            if (pending.save) {
+                saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
+            }
+            config_bridge.syncFromRuntime(io, &rt.settings);
+            app.pacer.markActivity(now_ticks);
         } else if (app.settings_changed) {
             app.settings_changed = false;
             rt.applySettings(app.settings);
+            config_bridge.syncFromRuntime(io, &rt.settings);
+            saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
+        }
+
+        if (config_bridge.takePendingEmotion(io)) |emo| {
+            rt.setPreviewEmotion(emo);
+            app.preview_emotion = null;
+            app.pacer.markActivity(now_ticks);
         }
 
         const snap = try rt.step(dt, now_ticks, app.cursor_gaze);
+        const inst_fps: f32 = if (dt_ms > 0)
+            1000.0 / @as(f32, @floatFromInt(dt_ms))
+        else
+            @floatFromInt(snap.target_fps);
+        smoothed_fps = if (smoothed_fps <= 0.0) inst_fps else smoothed_fps * 0.85 + inst_fps * 0.15;
+
+        config_bridge.updateStatus(io, .{
+            .fps = smoothed_fps,
+            .target_fps = snap.target_fps,
+            .emotion = snap.emotion,
+            .activity = snap.activity,
+            .model_kind = rt.settings.model.kind,
+            .model_path = rt.settings.model.modelPath(),
+            .load_outcome = @tagName(load_outcome),
+        });
+
         const bubble_overlay: puppet.desktop.sdl3_app.BubbleOverlay = .{
             .text = snap.bubble_text,
             .visible = snap.bubble_visible,
@@ -505,7 +586,7 @@ fn runDesktop(
     }
 }
 
-test "CliOptions.parse handles desktop flags, proxy passthrough, and query flags" {
+test "CliOptions.parse handles desktop flags, config port, proxy passthrough, and query flags" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const pick = smith.valueRangeAtMost(u8, 0, 4);
@@ -514,6 +595,8 @@ test "CliOptions.parse handles desktop flags, proxy passthrough, and query flags
                     const args = [_][]const u8{ "puppet", "--version" };
                     const opts = try CliOptions.parse(&args);
                     try std.testing.expectEqual(Mode.version, opts.mode);
+                    try std.testing.expectEqual(@as(u16, 4173), opts.config_port);
+                    try std.testing.expect(!opts.config_port_explicit);
                 },
                 1 => {
                     const args = [_][]const u8{ "puppet", "--check-sdl3", "--sdl-path", "/tmp/libSDL3.so.0" };
@@ -522,10 +605,12 @@ test "CliOptions.parse handles desktop flags, proxy passthrough, and query flags
                     try std.testing.expectEqualStrings("/tmp/libSDL3.so.0", opts.sdl_path.?);
                 },
                 2 => {
-                    const args = [_][]const u8{ "puppet", "--settings", "--model", "hiyori.model3.json", "--headless-acp" };
+                    const args = [_][]const u8{ "puppet", "--settings", "--config-port", "4999", "--model", "hiyori.model3.json", "--headless-acp" };
                     const opts = try CliOptions.parse(&args);
                     try std.testing.expectEqual(Mode.headless_acp, opts.mode);
                     try std.testing.expect(opts.open_settings);
+                    try std.testing.expectEqual(@as(u16, 4999), opts.config_port);
+                    try std.testing.expect(opts.config_port_explicit);
                     try std.testing.expectEqualStrings("hiyori.model3.json", opts.model_path.?);
                 },
                 3 => {
