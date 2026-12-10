@@ -1,5 +1,9 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
+
+extern "c" fn fflush(stream: ?*anyopaque) c_int;
+extern "c" fn close(fd: c_int) c_int;
 
 pub const csm_alignof_moc: usize = 64;
 pub const csm_alignof_model: usize = 16;
@@ -120,7 +124,32 @@ pub const Api = struct {
     csmGetDrawableMultiplyColors: ?*const fn (model: *const CsmModel) callconv(.c) [*]const CsmVector4 = null,
     csmGetDrawableScreenColors: ?*const fn (model: *const CsmModel) callconv(.c) [*]const CsmVector4 = null,
     csmResetDrawableDynamicFlags: ?*const fn (model: *CsmModel) callconv(.c) void = null,
+    csmSetLogFunction: ?*const fn (handler: CsmLogFunction) callconv(.c) void = null,
 };
+
+fn silentCubismLog(_: [*:0]const u8) callconv(.c) void {}
+
+fn reviveMocSilently(api: *const Api, address: *anyopaque, size: u32) ?*CsmMoc {
+    if (builtin.os.tag == .windows) {
+        return api.csmReviveMocInPlace(address, size);
+    }
+    _ = fflush(null);
+    const saved_stdout = std.c.dup(1);
+    if (saved_stdout < 0) {
+        return api.csmReviveMocInPlace(address, size);
+    }
+    defer {
+        _ = fflush(null);
+        _ = std.c.dup2(saved_stdout, 1);
+        _ = close(saved_stdout);
+    }
+    const dev_null = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY }, @as(std.c.mode_t, 0));
+    if (dev_null >= 0) {
+        _ = std.c.dup2(dev_null, 1);
+        _ = close(dev_null);
+    }
+    return api.csmReviveMocInPlace(address, size);
+}
 
 pub const Library = struct {
     dynlib: std.DynLib,
@@ -165,6 +194,9 @@ pub const Library = struct {
             diag.status = .symbol_missing;
             return err;
         };
+        if (api.csmSetLogFunction) |set_log| {
+            set_log(&silentCubismLog);
+        }
 
         diag.status = .loaded;
         return .{
@@ -235,6 +267,7 @@ fn resolveApi(lib: *std.DynLib, diag: *LoadDiagnostics) LoadError!Api {
         .csmGetDrawableMultiplyColors = lib.lookup(*const fn (*const CsmModel) callconv(.c) [*]const CsmVector4, "csmGetDrawableMultiplyColors"),
         .csmGetDrawableScreenColors = lib.lookup(*const fn (*const CsmModel) callconv(.c) [*]const CsmVector4, "csmGetDrawableScreenColors"),
         .csmResetDrawableDynamicFlags = lib.lookup(*const fn (*CsmModel) callconv(.c) void, "csmResetDrawableDynamicFlags"),
+        .csmSetLogFunction = lib.lookup(*const fn (CsmLogFunction) callconv(.c) void, "csmSetLogFunction"),
     };
 }
 
@@ -261,7 +294,7 @@ pub const CubismModel = struct {
             }
         }
 
-        const moc = api.csmReviveMocInPlace(moc_buf.ptr, size_u32) orelse {
+        const moc = reviveMocSilently(api, moc_buf.ptr, size_u32) orelse {
             return LoadError.MocReviveFailed;
         };
 
@@ -406,6 +439,30 @@ pub const CubismModel = struct {
         }
     }
 
+    pub fn parameterValuesSlice(self: *CubismModel) []f32 {
+        const count = self.parameterCount();
+        if (count == 0) return &.{};
+        return self.api.csmGetParameterValues(self.model)[0..count];
+    }
+
+    pub fn parameterMinSlice(self: *const CubismModel) []const f32 {
+        const count = self.parameterCount();
+        if (count == 0) return &.{};
+        return self.api.csmGetParameterMinimumValues(self.model)[0..count];
+    }
+
+    pub fn parameterMaxSlice(self: *const CubismModel) []const f32 {
+        const count = self.parameterCount();
+        if (count == 0) return &.{};
+        return self.api.csmGetParameterMaximumValues(self.model)[0..count];
+    }
+
+    pub fn parameterDefaultSlice(self: *const CubismModel) []const f32 {
+        const count = self.parameterCount();
+        if (count == 0) return &.{};
+        return self.api.csmGetParameterDefaultValues(self.model)[0..count];
+    }
+
     pub fn partCount(self: *const CubismModel) usize {
         const count_fn = self.api.csmGetPartCount orelse return 0;
         const c = count_fn(self.model);
@@ -421,6 +478,12 @@ pub const CubismModel = struct {
             if (std.mem.eql(u8, c_str, id)) return i;
         }
         return null;
+    }
+
+    pub fn getPartOpacityById(self: *const CubismModel, id: []const u8) f32 {
+        const op_fn = self.api.csmGetPartOpacities orelse return 0.0;
+        const idx = self.findPartIndex(id) orelse return 0.0;
+        return op_fn(@constCast(self.model))[idx];
     }
 
     pub fn setPartOpacityById(self: *CubismModel, id: []const u8, opacity: f32) void {

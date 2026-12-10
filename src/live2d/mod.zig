@@ -8,6 +8,7 @@ pub const spring = @import("spring.zig");
 pub const model_json = @import("model_json.zig");
 pub const cubism_dyn = @import("cubism_dyn.zig");
 pub const png = @import("png.zig");
+pub const physics = @import("physics.zig");
 pub const backend = @import("backend.zig");
 
 pub const Live2dAvatar = backend.Live2dAvatar;
@@ -25,6 +26,7 @@ test "live2d submodules integrate end-to-end across model json, emotions, eye tr
                 std.testing.refAllDecls(model_json);
                 std.testing.refAllDecls(cubism_dyn);
                 std.testing.refAllDecls(png);
+                std.testing.refAllDecls(physics);
                 std.testing.refAllDecls(backend);
             }
 
