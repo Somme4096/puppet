@@ -12,7 +12,7 @@ project_goals:
     - "Support Live2D (with optional runtime CubismCore loading) and VRM (open glTF 2.0)"
     - "Avoid Electron, Chromium, embedded LLMs, memory databases, and computer-use bloat"
     - "Throttle GPU rendering adaptively across 60 FPS active, 20 FPS idle, and 0 FPS paused states"
-    - "Provide a bare-bone native GUI for settings in this phase"
+    - "Serve a shadcn/ui web configuration frontend from a native Zig HTTP server"
 
 packages:
   - name: "agents"
@@ -750,8 +750,8 @@ packages:
       - "module src/pages/devtools"
       - "module src/pages/devtools/beat-sync.vue"
     decision: "partial"
-    zig_target: "src/gui/barebone.zig"
-    rationale: "Preserve settings page taxonomy only, replace Vue web pages with bare-bone native GUI settings"
+    zig_target: "src/web/server.zig"
+    rationale: "Preserve settings page taxonomy with a shadcn/ui web configuration app served by src/web/"
   - name: "stage-shared"
     npm_name: "@proj-airi/stage-shared"
     category: "shared_runtime"
@@ -1188,4 +1188,6 @@ native_additions:
   - module: "src/desktop/"
     purpose: "Dynamic SDL3 3.4.20 transparent window, alpha click-through hit-test, and adaptive 60/20/0 FPS frame pacer"
   - module: "src/gui/"
-    purpose: "Bare-bone immediate-mode native Settings GUI with embedded 5x7 bitmap font"
+    purpose: "Shared Rect, Color, and embedded 5x7 bitmap font primitives"
+  - module: "src/web/"
+    purpose: "Native Zig HTTP config server and static asset host for the shadcn/ui settings app"

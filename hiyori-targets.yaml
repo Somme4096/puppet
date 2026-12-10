@@ -136,3 +136,28 @@ targets:
     evidence:
       - "csmSetLogFunction plus POSIX fd 1 redirection around csmReviveMocInPlace completely silences Live2D Cubism SDK Core Version 5.1.0 banner on stdout"
       - "desktopAcpReaderWorker feeds AcpLineInbox in runDesktop while defer kill/join/deinit ordering ensures clean teardown"
+
+  - id: T8
+    name: "web-config-server-and-shadcn-ui"
+    status: verified
+    requirement: "Replace the embedded SDL3 settings window with a native Zig HTTP config server (src/web/) and a shadcn/ui web configuration app (web/) launched in the user browser via --settings, the Controls Island button, or pressing S."
+    airi_reference:
+      - "packages/stage-pages/src/components/settings-general-fields.vue"
+      - "/var/home/somme/src/llama.cpp/tools/server/server-http.cpp"
+      - "/var/home/somme/src/llama.cpp/scripts/ui-assets.cmake"
+    implementation_files:
+      - "src/gui/mod.zig"
+      - "src/desktop/controls_island.zig"
+      - "src/desktop/sdl3_app.zig"
+      - "src/web/server.zig"
+      - "src/web/mod.zig"
+      - "src/root.zig"
+      - "src/main.zig"
+      - "web/"
+    verification:
+      - "zig build test property tests exercising loopback GET/PUT/POST API endpoints, emotion preview, reset, CORS, static MIME types, SPA fallback, and .. traversal rejection"
+      - "pnpm --dir web exec tsc --noEmit and pnpm --dir web build producing web/dist/"
+      - "zig build, zig build lint, and strict check --repo . --deny-warnings README.md pass cleanly"
+    evidence:
+      - "ConfigServer serves JSON settings/status APIs and static web/dist assets on 127.0.0.1 with clean atomic-flag plus self-connect shutdown"
+      - "runDesktop opens http://127.0.0.1:<port>/ via detached xdg-open and syncs settings, model reloads, and preview emotions bidirectionally every frame"
