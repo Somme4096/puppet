@@ -137,17 +137,21 @@ fn loadSettings(
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     opts: CliOptions,
-) !struct { path: []u8, settings: puppet.core.settings.AppSettings } {
+) !struct { path: []u8, settings: puppet.core.settings.AppSettings, loaded_from_file: bool } {
     const cfg_path = if (opts.config_path) |p|
         try gpa.dupe(u8, p)
     else
         try puppet.core.settings.AppSettings.resolveConfigPathAlloc(gpa, environ_map);
     errdefer gpa.free(cfg_path);
 
+    var loaded_from_file = false;
     var settings = puppet.core.settings.AppSettings.default();
     if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1024 * 1024))) |raw| {
         defer gpa.free(raw);
-        settings = puppet.core.settings.AppSettings.fromJsonSlice(gpa, raw) catch puppet.core.settings.AppSettings.default();
+        if (puppet.core.settings.AppSettings.fromJsonSlice(gpa, raw)) |parsed| {
+            settings = parsed;
+            loaded_from_file = true;
+        } else |_| {}
     } else |_| {}
 
     if (opts.model_path) |m| {
@@ -166,7 +170,7 @@ fn loadSettings(
         settings.acp.mode = .client;
     }
     settings.sanitize();
-    return .{ .path = cfg_path, .settings = settings };
+    return .{ .path = cfg_path, .settings = settings, .loaded_from_file = loaded_from_file };
 }
 
 fn saveSettings(
@@ -186,28 +190,33 @@ fn saveSettings(
 }
 
 fn loadInitialModel(
-    gpa: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     rt: *puppet.PuppetRuntime,
+    explicit_model: ?[]const u8,
 ) void {
-    const configured = rt.settings.model.modelPath();
-    if (configured.len > 0) {
-        rt.loadModelFile(io, configured) catch |err| {
-            printStderr(io, "puppet warning: failed to load model '{s}': {s}\n", .{ configured, @errorName(err) }) catch {};
-        };
-        return;
-    }
+    var req_buf: [puppet.core.settings.path_capacity]u8 = undefined;
+    const req: ?[]const u8 = if (explicit_model) |m| blk: {
+        const len = @min(m.len, req_buf.len);
+        @memcpy(req_buf[0..len], m[0..len]);
+        break :blk req_buf[0..len];
+    } else if (rt.settings.model.kind == .live2d and rt.settings.model.modelPath().len > 0) blk: {
+        const cfg_path = rt.settings.model.modelPath();
+        const len = @min(cfg_path.len, req_buf.len);
+        @memcpy(req_buf[0..len], cfg_path[0..len]);
+        break :blk req_buf[0..len];
+    } else null;
 
-    if (rt.settings.model.kind == .live2d) {
-        if (puppet.resolveDefaultLive2dModelPath(gpa, io, environ_map)) |default_path| {
-            defer gpa.free(default_path);
-            rt.loadModelFile(io, default_path) catch |err| {
-                printStderr(io, "puppet warning: failed to load default Live2D sample '{s}': {s}\n", .{ default_path, @errorName(err) }) catch {};
-            };
-        } else {
+    const outcome = rt.loadModelWithFallback(io, environ_map, req);
+    switch (outcome) {
+        .loaded_requested, .loaded_default_hiyori => {},
+        .fallback_hiyori => {
+            const bad = req orelse "";
+            printStderr(io, "puppet warning: failed to render '{s}', falling back to default Hiyori avatar\n", .{bad}) catch {};
+        },
+        .fallback_procedural => {
             printStderr(io, "puppet: Live2D sample avatar not found, run 'zig build fetch-live2d' to install Hiyori and CubismCore\n", .{}) catch {};
-        }
+        },
     }
 }
 
@@ -233,7 +242,7 @@ fn runHeadlessAcp(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0001, 1000);
     defer rt.deinit();
 
-    loadInitialModel(gpa, io, environ_map, &rt);
+    loadInitialModel(io, environ_map, &rt, opts.model_path);
 
     var in_buf: [65536]u8 = undefined;
     var fr = std.Io.File.stdin().readerStreaming(io, &in_buf);
@@ -366,13 +375,18 @@ fn runDesktop(
     var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
 
-    loadInitialModel(gpa, io, environ_map, &rt);
+    loadInitialModel(io, environ_map, &rt, opts.model_path);
 
+    const is_default_size = (loaded.settings.window.width == 360 and loaded.settings.window.height == 480) or
+        (loaded.settings.window.width == 450 and loaded.settings.window.height == 600) or
+        (loaded.settings.window.width * 3 < loaded.settings.window.height);
     var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, rt.settings, .{
         .open_settings = opts.open_settings,
+        .auto_size_window = !loaded.loaded_from_file or is_default_size,
         .sdl_path = opts.sdl_path,
     });
     defer app.deinit();
+    rt.applySettings(app.settings);
 
     var acp_child: ?puppet.acp.transport.ClientTransport = null;
     defer if (acp_child) |*c| c.kill();
@@ -404,7 +418,7 @@ fn runDesktop(
             rt.applySettings(app.settings);
             const next_path = rt.settings.model.modelPath();
             if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
-                loadInitialModel(gpa, io, environ_map, &rt);
+                loadInitialModel(io, environ_map, &rt, if (next_path.len > 0) next_path else null);
             }
             saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
         }

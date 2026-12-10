@@ -73,8 +73,8 @@ pub const MotionSettings = struct {
 };
 
 pub const WindowSettings = struct {
-    width: u32 = 360,
-    height: u32 = 480,
+    width: u32 = 450,
+    height: u32 = 600,
     pos_x: i32 = 64,
     pos_y: i32 = 64,
     always_on_top: bool = true,
@@ -146,8 +146,8 @@ const SerializedMotion = struct {
 };
 
 const SerializedWindow = struct {
-    width: u32 = 360,
-    height: u32 = 480,
+    width: u32 = 450,
+    height: u32 = 600,
     pos_x: i32 = 64,
     pos_y: i32 = 64,
     always_on_top: bool = true,

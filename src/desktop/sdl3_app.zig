@@ -32,14 +32,15 @@ pub const GpuProbeInfo = struct {
 pub const RunnerConfig = struct {
     open_settings: bool = false,
     enable_gpu_probe: bool = true,
+    auto_size_window: bool = true,
     sdl_path: ?[]const u8 = null,
     window_title: [:0]const u8 = "Puppet",
     settings_title: [:0]const u8 = "Puppet Settings",
 };
 
 pub const HitTestState = struct {
-    width: f32 = 360.0,
-    height: f32 = 480.0,
+    width: f32 = 450.0,
+    height: f32 = 600.0,
     click_through: bool = false,
     alpha_threshold: f32 = 0.15,
     bounds: frame_pacer.BoundingBox = .{},
@@ -146,10 +147,16 @@ pub fn probeGpu(lib: *const abi.Library) GpuProbeInfo {
 }
 
 pub fn buildAvatarWindowFlags(win_cfg: core.settings.WindowSettings) abi.SDL_WindowFlags {
-    var flags: abi.SDL_WindowFlags = abi.SDL_WINDOW_TRANSPARENT | abi.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    return buildAvatarWindowFlagsForDriver(win_cfg, false);
+}
+
+pub fn buildAvatarWindowFlagsForDriver(win_cfg: core.settings.WindowSettings, is_wayland: bool) abi.SDL_WindowFlags {
+    var flags: abi.SDL_WindowFlags = abi.SDL_WINDOW_TRANSPARENT |
+        abi.SDL_WINDOW_HIGH_PIXEL_DENSITY |
+        abi.SDL_WINDOW_RESIZABLE;
     if (win_cfg.borderless) flags |= abi.SDL_WINDOW_BORDERLESS;
     if (win_cfg.always_on_top) flags |= abi.SDL_WINDOW_ALWAYS_ON_TOP;
-    if (win_cfg.click_through) flags |= abi.SDL_WINDOW_NOT_FOCUSABLE;
+    if (win_cfg.click_through and !is_wayland) flags |= abi.SDL_WINDOW_NOT_FOCUSABLE;
     return flags;
 }
 
@@ -337,6 +344,125 @@ fn appendOval(
     }
 }
 
+pub const Live2dStageTransform = struct {
+    scale_px_per_unit: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    model_px_width: f32,
+    model_px_height: f32,
+    fit_scale: f32,
+    user_scale: f32,
+    render_w: f32,
+    render_h: f32,
+};
+
+pub fn computeLive2dStageTransform(
+    canvas: live2d.cubism_dyn.CanvasInfo,
+    render_w: f32,
+    render_h: f32,
+    model_cfg: core.settings.ModelSettings,
+) Live2dStageTransform {
+    const safe_rw = if (std.math.isFinite(render_w) and render_w > 1.0) render_w else 450.0;
+    const safe_rh = if (std.math.isFinite(render_h) and render_h > 1.0) render_h else 600.0;
+    const ppu = if (std.math.isFinite(canvas.pixels_per_unit) and canvas.pixels_per_unit > 0.0) canvas.pixels_per_unit else 1.0;
+    const cw = if (std.math.isFinite(canvas.width) and canvas.width > 0.0) canvas.width else 1.0;
+    const ch = if (std.math.isFinite(canvas.height) and canvas.height > 0.0) canvas.height else 1.4;
+    const model_px_w = @max(1.0, cw * ppu);
+    const model_px_h = @max(1.0, ch * ppu);
+    const fit = live2d.spring.fitModel(safe_rw, safe_rh, model_px_w, model_px_h, 1.0);
+    const user_scale = core.avatar.clampRange(model_cfg.scale, 0.01, 4.0);
+    return .{
+        .scale_px_per_unit = fit.scale * ppu * user_scale,
+        .anchor_x = fit.x + core.avatar.clampRange(model_cfg.offset_x, -2.0, 2.0) * safe_rw * 0.5,
+        .anchor_y = fit.y - core.avatar.clampRange(model_cfg.offset_y, -2.0, 2.0) * safe_rh * 0.5,
+        .model_px_width = model_px_w,
+        .model_px_height = model_px_h,
+        .fit_scale = fit.scale,
+        .user_scale = user_scale,
+        .render_w = safe_rw,
+        .render_h = safe_rh,
+    };
+}
+
+pub fn computeDisplayScaledWindowSize(
+    usable: abi.SDL_Rect,
+    requested_w: u32,
+    requested_h: u32,
+    auto_size: bool,
+) struct { w: u32, h: u32 } {
+    const req_w = @max(@as(u32, 160), @min(@as(u32, 3840), requested_w));
+    const req_h = @max(@as(u32, 160), @min(@as(u32, 2160), requested_h));
+    if (usable.w <= 0 or usable.h <= 0) {
+        return .{ .w = req_w, .h = req_h };
+    }
+    const max_w: u32 = @intCast(usable.w);
+    const max_h: u32 = @intCast(usable.h);
+    if (auto_size) {
+        const uh_f: f32 = @floatFromInt(usable.h);
+        const raw_h: u32 = @intFromFloat(@round(uh_f * 0.55));
+        const h = @min(max_h, @max(@as(u32, 450), raw_h));
+        const raw_w: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(h)) * 0.75));
+        const w = @min(max_w, @max(@as(u32, 340), raw_w));
+        return .{ .w = w, .h = h };
+    }
+    return .{
+        .w = @min(max_w, req_w),
+        .h = @min(max_h, req_h),
+    };
+}
+
+pub fn resolveCursorGazeState(
+    is_wayland: bool,
+    cursor_inside_window: bool,
+    has_sample: bool,
+    now_ms: u64,
+    last_move_ms: u64,
+    timeout_ms: u64,
+) bool {
+    if (!has_sample) return false;
+    if (is_wayland and !cursor_inside_window) return false;
+    return (now_ms -| last_move_ms) <= timeout_ms;
+}
+
+pub fn computeCursorGazeFromStage(
+    cursor_x: f32,
+    cursor_y: f32,
+    win_w: f32,
+    win_h: f32,
+    tf_opt: ?Live2dStageTransform,
+    canvas: live2d.cubism_dyn.CanvasInfo,
+) core.avatar.GazeTarget {
+    if (!std.math.isFinite(cursor_x) or !std.math.isFinite(cursor_y)) {
+        return .{};
+    }
+    const safe_ww = @max(1.0, if (std.math.isFinite(win_w)) win_w else 450.0);
+    const safe_wh = @max(1.0, if (std.math.isFinite(win_h)) win_h else 600.0);
+    const tf = tf_opt orelse {
+        return live2d.eye_tracking.focusTargetFromModelPoint(cursor_x, cursor_y, safe_ww, safe_wh);
+    };
+
+    const rx = cursor_x * (tf.render_w / safe_ww);
+    const ry = cursor_y * (tf.render_h / safe_wh);
+    const ch = if (std.math.isFinite(canvas.height) and canvas.height > 0.0) canvas.height else 1.4;
+    const eye_x = tf.anchor_x;
+    const eye_y = tf.anchor_y - (ch * 0.25) * tf.scale_px_per_unit;
+    const span_x = @max(1.0, tf.render_w * 0.45);
+    const span_y = @max(1.0, tf.render_h * 0.45);
+
+    var tx = (rx - eye_x) / span_x;
+    var ty = -(ry - eye_y) / span_y;
+    const len = @sqrt(tx * tx + ty * ty);
+    if (len > 1.0) {
+        tx /= len;
+        ty /= len;
+    }
+    return .{
+        .x = core.avatar.clampRange(tx, -1.0, 1.0),
+        .y = core.avatar.clampRange(ty, -1.0, 1.0),
+        .active = true,
+    };
+}
+
 pub fn projectLive2dDrawable(
     gpa: std.mem.Allocator,
     drawable: live2d.DrawableMesh,
@@ -352,13 +478,13 @@ pub fn projectLive2dDrawable(
     verts.clearRetainingCapacity();
     indices.clearRetainingCapacity();
 
-    const safe_rw = if (std.math.isFinite(render_w) and render_w > 1.0) render_w else 360.0;
-    const safe_rh = if (std.math.isFinite(render_h) and render_h > 1.0) render_h else 480.0;
-    const canvas_w = @max(0.25, if (std.math.isFinite(canvas.width)) canvas.width else 1.0);
-    const canvas_h = @max(0.25, if (std.math.isFinite(canvas.height)) canvas.height else 1.4);
-    const scale_px = @min(safe_rw / canvas_w, safe_rh / canvas_h) * core.avatar.clampRange(model_cfg.scale, 0.25, 4.0);
-    const cx = safe_rw * 0.5 + core.avatar.clampRange(model_cfg.offset_x, -2.0, 2.0) * safe_rw * 0.25;
-    const cy = safe_rh * 0.485 + core.avatar.clampRange(model_cfg.offset_y, -2.0, 2.0) * safe_rh * 0.25;
+    const tf = computeLive2dStageTransform(canvas, render_w, render_h, model_cfg);
+    const cw = if (std.math.isFinite(canvas.width) and canvas.width > 0.0) canvas.width else 1.0;
+    const ch = if (std.math.isFinite(canvas.height) and canvas.height > 0.0) canvas.height else 1.4;
+    const ox = if (std.math.isFinite(canvas.origin_x)) canvas.origin_x else cw * 0.5;
+    const oy = if (std.math.isFinite(canvas.origin_y)) canvas.origin_y else ch * 0.5;
+    const origin_shift_x = ox - cw * 0.5;
+    const origin_shift_y = oy - ch * 0.5;
 
     const vert_count = @min(drawable.positions.len, drawable.uvs.len);
     if (vert_count == 0 or drawable.indices.len < 3) return;
@@ -383,8 +509,8 @@ pub fn projectLive2dDrawable(
         const tu = if (std.math.isFinite(uv.x)) uv.x else 0.0;
         const tv = if (std.math.isFinite(uv.y)) 1.0 - uv.y else 1.0;
 
-        const sx = cx + px * scale_px;
-        const sy = cy - py * scale_px;
+        const sx = tf.anchor_x + (px + origin_shift_x) * tf.scale_px_per_unit;
+        const sy = tf.anchor_y - (py - origin_shift_y) * tf.scale_px_per_unit;
         try verts.append(gpa, .{
             .position = .{ .x = sx, .y = sy },
             .color = color,
@@ -499,6 +625,16 @@ pub const DesktopApp = struct {
     blend_mask_normal: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
     blend_mask_inverted: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
     blend_mul_premultiplied: abi.SDL_BlendMode = abi.SDL_BLENDMODE_MUL,
+    is_wayland: bool = false,
+    cursor_inside_window: bool = false,
+    has_cursor_sample: bool = false,
+    last_cursor_x: f32 = 0.0,
+    last_cursor_y: f32 = 0.0,
+    last_cursor_move_ms: u64 = 0,
+    last_stage_transform: ?Live2dStageTransform = null,
+    last_canvas_info: live2d.cubism_dyn.CanvasInfo = .{},
+    last_applied_win_w: u32 = 0,
+    last_applied_win_h: u32 = 0,
     cursor_gaze: core.avatar.GazeTarget = .{},
     config: RunnerConfig,
 
@@ -518,7 +654,24 @@ pub const DesktopApp = struct {
         }
         errdefer lib.syms.SDL_Quit();
 
-        const win_flags = buildAvatarWindowFlags(settings.window);
+        const driver_name = if (lib.syms.SDL_GetCurrentVideoDriver()) |drv| std.mem.span(drv) else "";
+        const is_wayland = std.ascii.eqlIgnoreCase(driver_name, "wayland");
+
+        var usable: abi.SDL_Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        const primary_display = lib.syms.SDL_GetPrimaryDisplay();
+        if (primary_display != 0) {
+            _ = lib.syms.SDL_GetDisplayUsableBounds(primary_display, &usable);
+        }
+        const sized = computeDisplayScaledWindowSize(
+            usable,
+            settings.window.width,
+            settings.window.height,
+            config.auto_size_window,
+        );
+        settings.window.width = sized.w;
+        settings.window.height = sized.h;
+
+        const win_flags = buildAvatarWindowFlagsForDriver(settings.window, is_wayland);
         const win = lib.syms.SDL_CreateWindow(
             config.window_title,
             @intCast(settings.window.width),
@@ -578,6 +731,9 @@ pub const DesktopApp = struct {
             .blend_mask_normal = if (mask_normal != abi.SDL_BLENDMODE_INVALID) mask_normal else abi.SDL_BLENDMODE_NONE,
             .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
             .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
+            .is_wayland = is_wayland,
+            .last_applied_win_w = settings.window.width,
+            .last_applied_win_h = settings.window.height,
             .config = config,
         };
 
@@ -762,6 +918,7 @@ pub const DesktopApp = struct {
         if (!self.running) return false;
 
         const now_ms = self.lib.syms.SDL_GetTicks();
+        self.updateCursorGaze(now_ms);
         if (self.pacer.shouldRender(now_ms)) {
             const active_emotion = self.preview_emotion orelse emotion;
             try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh, bubble);
@@ -771,6 +928,61 @@ pub const DesktopApp = struct {
             try self.renderSettingsFrame();
         }
         return self.running;
+    }
+
+    fn updateCursorGaze(self: *DesktopApp, now_ms: u64) void {
+        if (!self.is_wayland) {
+            var gx: f32 = 0.0;
+            var gy: f32 = 0.0;
+            _ = self.lib.syms.SDL_GetGlobalMouseState(&gx, &gy);
+            var wx: c_int = 0;
+            var wy: c_int = 0;
+            if (self.lib.syms.SDL_GetWindowPosition(self.avatar_window, &wx, &wy)) {
+                const rel_x = gx - @as(f32, @floatFromInt(wx));
+                const rel_y = gy - @as(f32, @floatFromInt(wy));
+                if (!self.has_cursor_sample or @abs(rel_x - self.last_cursor_x) > 0.5 or @abs(rel_y - self.last_cursor_y) > 0.5) {
+                    self.last_cursor_x = rel_x;
+                    self.last_cursor_y = rel_y;
+                    self.has_cursor_sample = true;
+                    self.last_cursor_move_ms = now_ms;
+                    self.pacer.markActivity(now_ms);
+                }
+            }
+        } else if (self.cursor_inside_window) {
+            var mx: f32 = 0.0;
+            var my: f32 = 0.0;
+            _ = self.lib.syms.SDL_GetMouseState(&mx, &my);
+            if (!self.has_cursor_sample or @abs(mx - self.last_cursor_x) > 0.5 or @abs(my - self.last_cursor_y) > 0.5) {
+                self.last_cursor_x = mx;
+                self.last_cursor_y = my;
+                self.has_cursor_sample = true;
+                self.last_cursor_move_ms = now_ms;
+                self.pacer.markActivity(now_ms);
+            }
+        }
+
+        const active = resolveCursorGazeState(
+            self.is_wayland,
+            self.cursor_inside_window,
+            self.has_cursor_sample,
+            now_ms,
+            self.last_cursor_move_ms,
+            1000,
+        );
+        if (!active) {
+            self.cursor_gaze = .{ .active = false };
+            return;
+        }
+        const w: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.width));
+        const h: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.height));
+        self.cursor_gaze = computeCursorGazeFromStage(
+            self.last_cursor_x,
+            self.last_cursor_y,
+            w,
+            h,
+            self.last_stage_transform,
+            self.last_canvas_info,
+        );
     }
 
     fn handleSdlEvent(self: *DesktopApp, ev: *const abi.SDL_Event) void {
@@ -802,9 +1014,39 @@ pub const DesktopApp = struct {
                     self.pacer.setWindowState(self.pacer.minimized, true, self.pacer.fullscreen_app_active);
                 }
             },
-            abi.SDL_EVENT_WINDOW_RESIZED => {
+            abi.SDL_EVENT_WINDOW_MOUSE_ENTER => {
+                if (ev.window.windowID == self.avatar_window_id) {
+                    self.cursor_inside_window = true;
+                    var mx: f32 = 0.0;
+                    var my: f32 = 0.0;
+                    _ = self.lib.syms.SDL_GetMouseState(&mx, &my);
+                    self.last_cursor_x = mx;
+                    self.last_cursor_y = my;
+                    self.has_cursor_sample = true;
+                    self.last_cursor_move_ms = now_ms;
+                    self.pacer.markActivity(now_ms);
+                }
+            },
+            abi.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
+                if (ev.window.windowID == self.avatar_window_id) {
+                    self.cursor_inside_window = false;
+                    self.cursor_gaze = .{ .active = false };
+                }
+            },
+            abi.SDL_EVENT_WINDOW_RESIZED, abi.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
                 if (self.settings_window != null and ev.window.windowID == self.settings_window_id) {
-                    self.gui_state.setPanelSize(@floatFromInt(ev.window.data1), @floatFromInt(ev.window.data2));
+                    if (ev.type == abi.SDL_EVENT_WINDOW_RESIZED) {
+                        self.gui_state.setPanelSize(@floatFromInt(ev.window.data1), @floatFromInt(ev.window.data2));
+                    }
+                } else if (ev.window.windowID == self.avatar_window_id) {
+                    var ww: c_int = 0;
+                    var wh: c_int = 0;
+                    if (self.lib.syms.SDL_GetWindowSize(self.avatar_window, &ww, &wh) and ww > 0 and wh > 0) {
+                        self.settings.window.width = @max(@as(u32, 160), @as(u32, @intCast(ww)));
+                        self.settings.window.height = @max(@as(u32, 160), @as(u32, @intCast(wh)));
+                        self.last_applied_win_w = self.settings.window.width;
+                        self.last_applied_win_h = self.settings.window.height;
+                    }
                 }
                 self.pacer.markActivity(now_ms);
             },
@@ -842,13 +1084,11 @@ pub const DesktopApp = struct {
                         .mouse_move = .{ .x = ev.motion.x, .y = ev.motion.y },
                     });
                 } else if (ev.motion.windowID == self.avatar_window_id) {
-                    const w: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.width));
-                    const h: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.height));
-                    self.cursor_gaze = .{
-                        .x = core.avatar.clampRange((ev.motion.x / w) * 2.0 - 1.0, -1.0, 1.0),
-                        .y = core.avatar.clampRange(1.0 - (ev.motion.y / h) * 2.0, -1.0, 1.0),
-                        .active = true,
-                    };
+                    self.cursor_inside_window = true;
+                    self.last_cursor_x = ev.motion.x;
+                    self.last_cursor_y = ev.motion.y;
+                    self.has_cursor_sample = true;
+                    self.last_cursor_move_ms = now_ms;
                 }
             },
             abi.SDL_EVENT_MOUSE_BUTTON_DOWN => {
@@ -857,6 +1097,12 @@ pub const DesktopApp = struct {
                     self.gui_state.handleEvent(&self.settings, .{
                         .mouse_down = .{ .x = ev.button.x, .y = ev.button.y, .button = ev.button.button },
                     });
+                } else if (ev.button.windowID == self.avatar_window_id) {
+                    self.cursor_inside_window = true;
+                    self.last_cursor_x = ev.button.x;
+                    self.last_cursor_y = ev.button.y;
+                    self.has_cursor_sample = true;
+                    self.last_cursor_move_ms = now_ms;
                 }
             },
             abi.SDL_EVENT_MOUSE_BUTTON_UP => {
@@ -865,6 +1111,12 @@ pub const DesktopApp = struct {
                     self.gui_state.handleEvent(&self.settings, .{
                         .mouse_up = .{ .x = ev.button.x, .y = ev.button.y, .button = ev.button.button },
                     });
+                } else if (ev.button.windowID == self.avatar_window_id) {
+                    self.cursor_inside_window = true;
+                    self.last_cursor_x = ev.button.x;
+                    self.last_cursor_y = ev.button.y;
+                    self.has_cursor_sample = true;
+                    self.last_cursor_move_ms = now_ms;
                 }
             },
             else => {},
@@ -960,6 +1212,8 @@ pub const DesktopApp = struct {
         const render_h: f32 = @floatFromInt(out_h_i);
         const win_w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
         const win_h: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.height));
+        self.last_stage_transform = computeLive2dStageTransform(scene.canvas, render_w, render_h, self.settings.model);
+        self.last_canvas_info = scene.canvas;
 
         const has_targets = self.ensureOffscreenTargets(out_w_i, out_h_i);
         self.bounds_pts.clearRetainingCapacity();
@@ -1086,7 +1340,7 @@ pub const DesktopApp = struct {
         self.hit_state = .{
             .width = win_w,
             .height = win_h,
-            .click_through = self.settings.window.click_through,
+            .click_through = if (self.is_wayland) false else self.settings.window.click_through,
             .alpha_threshold = self.settings.window.alpha_threshold,
             .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, win_w, win_h),
             .custom_mesh_only = true,
@@ -1145,11 +1399,17 @@ pub const DesktopApp = struct {
         _ = self.lib.syms.SDL_SetWindowAlwaysOnTop(self.avatar_window, self.settings.window.always_on_top);
         _ = self.lib.syms.SDL_SetWindowBordered(self.avatar_window, !self.settings.window.borderless);
         _ = self.lib.syms.SDL_SetWindowOpacity(self.avatar_window, self.settings.window.opacity);
-        _ = self.lib.syms.SDL_SetWindowSize(
-            self.avatar_window,
-            @intCast(self.settings.window.width),
-            @intCast(self.settings.window.height),
-        );
+        if (self.settings.window.width != self.last_applied_win_w or
+            self.settings.window.height != self.last_applied_win_h)
+        {
+            _ = self.lib.syms.SDL_SetWindowSize(
+                self.avatar_window,
+                @intCast(self.settings.window.width),
+                @intCast(self.settings.window.height),
+            );
+            self.last_applied_win_w = self.settings.window.width;
+            self.last_applied_win_h = self.settings.window.height;
+        }
     }
 };
 
@@ -1259,6 +1519,79 @@ test "projectLive2dDrawable flips Y and UVs and produces premultiplied finite ve
             try std.testing.expect(verts.items[0].color.r <= verts.items[0].color.a + 1e-5);
             try std.testing.expect(verts.items[0].color.g <= verts.items[0].color.a + 1e-5);
             try std.testing.expect(verts.items[0].color.b <= verts.items[0].color.a + 1e-5);
+        }
+    }.property, .{});
+}
+
+test "computeLive2dStageTransform and computeDisplayScaledWindowSize match AIRI scaling across displays" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const viewports = [_][2]f32{
+                .{ 450.0, 600.0 },
+                .{ 713.0, 950.0 },
+                .{ 3840.0, 1260.0 },
+                .{ 1920.0, 1080.0 },
+            };
+            const vp = viewports[smith.valueRangeAtMost(u8, 0, viewports.len - 1)];
+            const canvas: live2d.cubism_dyn.CanvasInfo = .{
+                .width = 1.0,
+                .height = 4175.0 / 2976.0,
+                .origin_x = 0.5,
+                .origin_y = 2087.5 / 2976.0,
+                .pixels_per_unit = 2976.0,
+            };
+            const tf = computeLive2dStageTransform(canvas, vp[0], vp[1], .{});
+            const exp_fit_scale = @min(vp[0] / tf.model_px_width, vp[1] / tf.model_px_height) * 2.0;
+            try std.testing.expectApproxEqAbs(exp_fit_scale * 2976.0, tf.scale_px_per_unit, 1e-2);
+            try std.testing.expectApproxEqAbs(vp[0] * 0.5, tf.anchor_x, 1e-2);
+            try std.testing.expectApproxEqAbs(vp[1], tf.anchor_y, 1e-2);
+
+            const displays = [_][2]c_int{
+                .{ 1280, 720 },
+                .{ 1920, 1080 },
+                .{ 3072, 1728 },
+                .{ 3840, 1260 },
+                .{ 3840, 2160 },
+            };
+            for (displays) |disp| {
+                const sz = computeDisplayScaledWindowSize(.{ .x = 0, .y = 0, .w = disp[0], .h = disp[1] }, 450, 600, true);
+                try std.testing.expect(sz.w >= 340 and sz.w <= @as(u32, @intCast(disp[0])));
+                try std.testing.expect(sz.h >= 450 and sz.h <= @as(u32, @intCast(disp[1])));
+                const clamped = computeDisplayScaledWindowSize(.{ .x = 0, .y = 0, .w = disp[0], .h = disp[1] }, 4000, 3000, false);
+                try std.testing.expect(clamped.w <= @as(u32, @intCast(disp[0])));
+                try std.testing.expect(clamped.h <= @as(u32, @intCast(disp[1])));
+            }
+        }
+    }.property, .{});
+}
+
+test "resolveCursorGazeState and computeCursorGazeFromStage handle Wayland boundaries and eye origin" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const wayland_outside = resolveCursorGazeState(true, false, true, 2000, 1950, 1000);
+            try std.testing.expect(!wayland_outside);
+            const wayland_inside = resolveCursorGazeState(true, true, true, 2000, 1500, 1000);
+            try std.testing.expect(wayland_inside);
+            const expired = resolveCursorGazeState(smith.value(bool), true, true, 2501, 1500, 1000);
+            try std.testing.expect(!expired);
+
+            const canvas: live2d.cubism_dyn.CanvasInfo = .{
+                .width = 1.0,
+                .height = 1.4,
+                .origin_x = 0.5,
+                .origin_y = 0.7,
+                .pixels_per_unit = 1000.0,
+            };
+            const tf = computeLive2dStageTransform(canvas, 900.0, 1200.0, .{});
+            const center_gaze = computeCursorGazeFromStage(450.0, 300.0, 900.0, 1200.0, tf, canvas);
+            try std.testing.expect(center_gaze.active);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), center_gaze.x, 1e-4);
+            try std.testing.expect(center_gaze.y > 0.4);
+
+            const cx = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -500, 2000)));
+            const cy = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -500, 2000)));
+            const any_gaze = computeCursorGazeFromStage(cx, cy, 900.0, 1200.0, tf, canvas);
+            try std.testing.expect(any_gaze.x * any_gaze.x + any_gaze.y * any_gaze.y <= 1.001);
         }
     }.property, .{});
 }

@@ -432,6 +432,13 @@ pub const Symbols = struct {
         dstAlphaFactor: SDL_BlendFactor,
         alphaOperation: SDL_BlendOperation,
     ) callconv(.c) SDL_BlendMode,
+    SDL_GetPrimaryDisplay: *const fn () callconv(.c) SDL_DisplayID,
+    SDL_GetDisplayForWindow: *const fn (window: *SDL_Window) callconv(.c) SDL_DisplayID,
+    SDL_GetDisplayUsableBounds: *const fn (displayID: SDL_DisplayID, rect: *SDL_Rect) callconv(.c) bool,
+    SDL_GetWindowDisplayScale: *const fn (window: *SDL_Window) callconv(.c) f32,
+    SDL_GetWindowPixelDensity: *const fn (window: *SDL_Window) callconv(.c) f32,
+    SDL_GetMouseState: *const fn (x: ?*f32, y: ?*f32) callconv(.c) SDL_MouseButtonFlags,
+    SDL_GetGlobalMouseState: *const fn (x: ?*f32, y: ?*f32) callconv(.c) SDL_MouseButtonFlags,
 };
 
 pub const GpuSymbols = struct {
@@ -591,6 +598,13 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_UpdateTexture) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetRenderTarget) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_ComposeCustomBlendMode) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetPrimaryDisplay) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetDisplayForWindow) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetDisplayUsableBounds) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetWindowDisplayScale) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetWindowPixelDensity) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetMouseState) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetGlobalMouseState) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowHitTest) != 0);
             } else |err| switch (err) {
                 error.MissingSymbol => return err,
