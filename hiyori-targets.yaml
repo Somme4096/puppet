@@ -62,3 +62,77 @@ targets:
     evidence:
       - "FocusController physics (max_speed=40/7.5, acceleration_time=1/150, epsilon=0.01) drive ParamEyeBallX/Y, ParamAngleX/Y/Z, and ParamBodyAngleX while skipping idle ParamEyeBallX/Y motion curves"
       - "DesktopApp keeps Wayland window interactive, seeds SDL_GetMouseState on SDL_EVENT_WINDOW_MOUSE_ENTER, polls active cursor on Wayland and global cursor elsewhere, and deactivates on MOUSE_LEAVE or 1000ms stillness"
+
+  - id: T4
+    name: "live2d-cubism-physics3"
+    status: verified
+    requirement: "Port Cubism 5 .physics3.json multi-subrig pendulum simulation (air resistance, rotational input accumulation, particle Verlet integration, sub-frame output interpolation, and stabilization) so Hiyori hair, ribbons, and skirt react naturally to head and body movement."
+    airi_reference:
+      - "CubismSdkForWeb-5-r.3/Framework/src/physics/cubismphysics.ts"
+      - "assets/live2d/Hiyori/Hiyori.physics3.json"
+    implementation_files:
+      - "src/live2d/physics.zig"
+      - "src/live2d/cubism_dyn.zig"
+      - "src/live2d/mod.zig"
+      - "src/live2d/backend.zig"
+    verification:
+      - "zig build test property verifying synthetic PhysicsRig pendulum excitation and decay to rest"
+      - "zig build test property loading Hiyori.physics3.json (11 subrigs) against Hiyori.moc3 and verifying finite response on ParamHairFront, ParamHairBack, and Param_Angle_Rotation_1_ArtMesh61"
+    evidence:
+      - "parsePhysics3 parses all 11 subrigs from Hiyori.physics3.json and initializes stabilization placement cleanly"
+      - "PhysicsRig.evaluate runs bounded substeps with interpolated output parameters right before csmUpdateModel in Live2dAvatar.step"
+
+  - id: T5
+    name: "live2d-multi-motion-and-touch"
+    status: verified
+    requirement: "Load all Idle and TapBody motions from .model3.json, cycle idle motions randomly with smooth cosine crossfades, trigger TapBody playback on body tap, enforce Pose3 exclusive part radio groups, and map touch hit bounds to AIRI 2x upper-half stage framing."
+    airi_reference:
+      - "packages/stage-ui-live2d/src/components/scenes/live2d/Model.vue"
+      - "assets/live2d/Hiyori/Hiyori.model3.json"
+      - "assets/live2d/Hiyori/Hiyori.pose3.json"
+    implementation_files:
+      - "src/live2d/backend.zig"
+      - "src/live2d/cubism_dyn.zig"
+      - "src/root.zig"
+    verification:
+      - "zig build test property verifying Hiyori loads 9 Idle motions and 1 TapBody motion, triggers TapBody on body tap, and returns automatically to Idle"
+      - "zig build test property verifying PartArmA/PartArmB exclusive pose3 radio group selection during PartArmB idle motions"
+    evidence:
+      - "Live2dAvatar loads 9 idle_motions and 1 tap_body_motions entry from Hiyori.model3.json with cosine crossfading and idle cycling"
+      - "Pose3 radio-group resolution selects the active part weighted by motion curves so PartArmA and PartArmB never render simultaneously"
+
+  - id: T6
+    name: "frameless-controls-island-and-resize"
+    status: verified
+    requirement: "Port AIRI ControlsIsland hover chrome (expand/collapse drawer, window drag handle, settings, pin on top, fade on hover, reset view, borderless toggle, close), frameless 8px edge resize hit-testing, and mouse-wheel stage zoom in native SDL3."
+    airi_reference:
+      - "apps/stage-tamagotchi/src/renderer/components/stage-islands/controls-island/index.vue"
+      - "apps/stage-tamagotchi/src/renderer/pages/index.vue"
+    implementation_files:
+      - "src/desktop/controls_island.zig"
+      - "src/desktop/mod.zig"
+      - "src/desktop/sdl3_app.zig"
+    verification:
+      - "zig build test property verifying ControlsIslandState non-overlapping layout, click actions, 1500ms auto-collapse, and fade-on-hover convergence"
+      - "zig build test property verifying HitTestState prioritizes drag handle, keeps action buttons interactive, and returns resize_* on outer 8px borderless edges"
+    evidence:
+      - "ControlsIslandState renders crisp native vector icons scaled by SDL_GetRenderOutputSize with hovered tooltips and fade-on-hover avatar opacity attenuation"
+      - "DesktopApp routes avatar pointer clicks outside the island to PuppetRuntime tap/pat gestures and handles mouse-wheel zoom cleanly"
+
+  - id: T7
+    name: "desktop-acp-live-reader-and-clean-stdout"
+    status: verified
+    requirement: "Stream live ACP subprocess stdout into the desktop loop via a bounded thread-safe inbox, and keep headless/proxy stdout strictly pure NDJSON by silencing CubismCore version logging."
+    airi_reference:
+      - "src/acp/transport.zig"
+    implementation_files:
+      - "src/live2d/cubism_dyn.zig"
+      - "src/acp/transport.zig"
+      - "src/main.zig"
+    verification:
+      - "zig build test property verifying AcpLineInbox capacity clamping, empty-line skipping, and FIFO drain with zero leaks"
+      - "Piped ./zig-out/bin/puppet --headless-acp outputs pure parseable NDJSON with zero CubismCore stdout banner"
+      - "2s desktop launch with --acp-cmd emitting agent_message_chunk runs cleanly without crashing"
+    evidence:
+      - "csmSetLogFunction plus POSIX fd 1 redirection around csmReviveMocInPlace completely silences Live2D Cubism SDK Core Version 5.1.0 banner on stdout"
+      - "desktopAcpReaderWorker feeds AcpLineInbox in runDesktop while defer kill/join/deinit ordering ensures clean teardown"

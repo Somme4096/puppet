@@ -362,6 +362,25 @@ fn runProxy(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
     _ = try transport.child.wait(io);
 }
 
+const DesktopAcpReaderCtx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    stdout: std.Io.File,
+    inbox: *puppet.acp.transport.AcpLineInbox,
+};
+
+fn desktopAcpReaderWorker(ctx: *DesktopAcpReaderCtx) void {
+    var buf: [65536]u8 = undefined;
+    var fr = ctx.stdout.readerStreaming(ctx.io, &buf);
+    const reader = &fr.interface;
+    while (reader.takeDelimiter('\n') catch null) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > 0) {
+            ctx.inbox.push(ctx.gpa, ctx.io, line) catch break;
+        }
+    }
+}
+
 fn runDesktop(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -388,16 +407,40 @@ fn runDesktop(
     defer app.deinit();
     rt.applySettings(app.settings);
 
+    var acp_inbox: puppet.acp.transport.AcpLineInbox = .{};
+    defer acp_inbox.deinit(gpa);
     var acp_child: ?puppet.acp.transport.ClientTransport = null;
-    defer if (acp_child) |*c| c.kill();
+    var acp_reader_ctx: DesktopAcpReaderCtx = undefined;
+    var acp_reader_thread: ?std.Thread = null;
+    defer {
+        if (acp_child) |*c| c.kill();
+        if (acp_reader_thread) |t| t.join();
+    }
+
     const acp_cmd = rt.settings.acp.command();
     if (acp_cmd.len > 0) {
         const argv = [_][]const u8{ "/bin/sh", "-c", acp_cmd };
-        if (puppet.acp.transport.ClientTransport.spawn(io, &argv, null)) |spawned| {
+        const acp_cwd = rt.settings.acp.cwd();
+        if (puppet.acp.transport.ClientTransport.spawn(io, &argv, if (acp_cwd.len > 0) acp_cwd else null)) |spawned| {
             var tr = spawned;
             _ = tr.sendInitialize(gpa, puppet.acp.protocol.protocol_v2, "puppet", puppet.version) catch {};
             acp_child = tr;
+            if (acp_child.?.child.stdout) |child_out| {
+                acp_reader_ctx = .{
+                    .gpa = gpa,
+                    .io = io,
+                    .stdout = child_out,
+                    .inbox = &acp_inbox,
+                };
+                acp_reader_thread = std.Thread.spawn(.{}, desktopAcpReaderWorker, .{&acp_reader_ctx}) catch null;
+            }
         } else |_| {}
+    }
+
+    var drained_lines: std.ArrayList([]u8) = .empty;
+    defer {
+        for (drained_lines.items) |l| gpa.free(l);
+        drained_lines.deinit(gpa);
     }
 
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
@@ -406,6 +449,29 @@ fn runDesktop(
         const dt_ms = now_ticks -| prev_ticks;
         prev_ticks = now_ticks;
         const dt = @as(f32, @floatFromInt(@max(@as(u64, 1), @min(dt_ms, 250)))) / 1000.0;
+
+        drained_lines.clearRetainingCapacity();
+        acp_inbox.drain(gpa, io, &drained_lines) catch {};
+        for (drained_lines.items) |line| {
+            defer gpa.free(line);
+            if (rt.ingestAcpLine(line, now_ticks)) |out| {
+                app.pacer.setExternalActive(out.wake_active, now_ticks);
+                if (out.wake_active) {
+                    app.pacer.markActivity(now_ticks);
+                }
+            } else |_| {}
+        }
+        drained_lines.clearRetainingCapacity();
+
+        for (app.pointer_events.items) |pev| {
+            switch (pev.kind) {
+                .down => rt.onPointerDown(pev.x, pev.y, pev.at_ms),
+                .move => rt.onPointerMove(pev.x, pev.y, pev.at_ms),
+                .up => rt.onPointerUp(pev.x, pev.y, pev.at_ms),
+                .cancel => rt.onPointerCancel(),
+            }
+        }
+        app.pointer_events.clearRetainingCapacity();
 
         if (app.save_requested) {
             app.save_requested = false;
@@ -416,11 +482,15 @@ fn runDesktop(
             const prev_kind = rt.settings.model.kind;
 
             rt.applySettings(app.settings);
+            app.settings_changed = false;
             const next_path = rt.settings.model.modelPath();
             if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
                 loadInitialModel(io, environ_map, &rt, if (next_path.len > 0) next_path else null);
             }
             saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
+        } else if (app.settings_changed) {
+            app.settings_changed = false;
+            rt.applySettings(app.settings);
         }
 
         const snap = try rt.step(dt, now_ticks, app.cursor_gaze);

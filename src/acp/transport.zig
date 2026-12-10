@@ -375,6 +375,51 @@ pub const ObserverProxy = struct {
     }
 };
 
+pub const AcpLineInbox = struct {
+    mutex: std.Io.Mutex = .init,
+    lines: std.ArrayList([]u8) = .empty,
+    max_queued: usize = 256,
+
+    pub fn deinit(self: *AcpLineInbox, gpa: std.mem.Allocator) void {
+        for (self.lines.items) |line| {
+            gpa.free(line);
+        }
+        self.lines.deinit(gpa);
+    }
+
+    pub fn push(
+        self: *AcpLineInbox,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        raw_line: []const u8,
+    ) !void {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0) return;
+        const copy = try gpa.dupe(u8, line);
+        errdefer gpa.free(copy);
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.max_queued > 0 and self.lines.items.len >= self.max_queued) {
+            gpa.free(self.lines.orderedRemove(0));
+        }
+        try self.lines.append(gpa, copy);
+    }
+
+    pub fn drain(
+        self: *AcpLineInbox,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        out: *std.ArrayList([]u8),
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.lines.items.len == 0) return;
+        try out.appendSlice(gpa, self.lines.items);
+        self.lines.clearRetainingCapacity();
+    }
+};
+
 fn appendNewlineAlloc(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     const out = try gpa.alloc(u8, raw.len + 1);
     @memcpy(out[0..raw.len], raw);
@@ -446,6 +491,39 @@ test "client transport builds valid v1 and v2 NDJSON requests" {
             defer pf3.deinit();
             try std.testing.expectEqualStrings("session/prompt", pf3.frame.request.method);
             try std.testing.expect(std.meta.hasFn(ClientTransport, "spawn"));
+        }
+    }.property, .{});
+}
+
+test "AcpLineInbox enforces capacity bound, skips empty lines, and drains in FIFO order" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            const cap: u8 = smith.valueRangeAtMost(u8, 1, 8);
+            var inbox: AcpLineInbox = .{ .max_queued = cap };
+            defer inbox.deinit(gpa);
+
+            try inbox.push(gpa, io, "   \r\n");
+            const count: u8 = smith.valueRangeAtMost(u8, 1, 16);
+            var buf: [32]u8 = undefined;
+            for (0..count) |idx| {
+                const msg = try std.fmt.bufPrint(&buf, "  line-{d}\n", .{idx});
+                try inbox.push(gpa, io, msg);
+            }
+
+            var drained: std.ArrayList([]u8) = .empty;
+            defer {
+                for (drained.items) |l| gpa.free(l);
+                drained.deinit(gpa);
+            }
+            try inbox.drain(gpa, io, &drained);
+
+            const expected_len = @min(count, cap);
+            try std.testing.expectEqual(@as(usize, expected_len), drained.items.len);
+            const first_idx = count - expected_len;
+            const exp_first = try std.fmt.bufPrint(&buf, "line-{d}", .{first_idx});
+            try std.testing.expectEqualStrings(exp_first, drained.items[0]);
         }
     }.property, .{});
 }
