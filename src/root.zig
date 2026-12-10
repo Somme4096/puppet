@@ -230,6 +230,30 @@ pub const PuppetRuntime = struct {
         return self.live2dScene() != null;
     }
 
+    pub fn onPointerDown(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
+        if (self.settings.model.kind == .live2d) {
+            self.live2d_avatar.onPointerDown(px, py, at_ms);
+        }
+    }
+
+    pub fn onPointerMove(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
+        if (self.settings.model.kind == .live2d) {
+            _ = self.live2d_avatar.onPointerMove(px, py, at_ms);
+        }
+    }
+
+    pub fn onPointerUp(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
+        if (self.settings.model.kind == .live2d) {
+            _ = self.live2d_avatar.onPointerUp(px, py, at_ms);
+        }
+    }
+
+    pub fn onPointerCancel(self: *PuppetRuntime) void {
+        if (self.settings.model.kind == .live2d) {
+            self.live2d_avatar.onPointerCancel();
+        }
+    }
+
     fn ensureCubismLoaded(self: *PuppetRuntime, io: std.Io, environ_map: ?*const std.process.Environ.Map) void {
         if (self.live2d_avatar.cubism_lib != null) return;
         const explicit = self.settings.model.cubismLibPath();
