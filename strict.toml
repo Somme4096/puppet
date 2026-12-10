@@ -16,6 +16,8 @@ glTF = "Data"
 AIRI = "Component"
 YAML = "Data"
 NDJSON = "Data"
+Hiyori = "Data"
+PNG = "Data"
 
 [rules]
 profile = "standard"
@@ -23,7 +25,7 @@ deny_warnings = true
 
 [files]
 include = ["README.md"]
-exclude = [".git/**", ".zig-cache/**", "zig-out/**"]
+exclude = [".git/**", ".zig-cache/**", "zig-out/**", "assets/live2d/**"]
 
 [harvest]
 include_dirs = ["src", "tools"]

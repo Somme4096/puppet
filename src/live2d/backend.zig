@@ -6,6 +6,7 @@ const eye_tracking = @import("eye_tracking.zig");
 const spring = @import("spring.zig");
 const model_json = @import("model_json.zig");
 const cubism_dyn = @import("cubism_dyn.zig");
+const png = @import("png.zig");
 
 pub const Vec2 = cubism_dyn.CsmVector2;
 
@@ -22,9 +23,21 @@ pub const DrawableMesh = struct {
     opacity: f32,
     blend_mode: DrawableBlendMode = .normal,
     double_sided: bool = false,
+    is_inverted_mask: bool = false,
+    masks: []const c_int = &.{},
+    multiply_color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
     positions: []const Vec2,
     uvs: []const Vec2,
     indices: []const u16,
+};
+
+pub const RenderScene = struct {
+    drawables: []const DrawableMesh = &.{},
+    all_drawables: []const DrawableMesh = &.{},
+    textures: []const png.RgbaImage = &.{},
+    texture_generation: u64 = 0,
+    canvas: cubism_dyn.CanvasInfo = .{},
+    using_cubism_core: bool = false,
 };
 
 pub const AvatarStepResult = struct {
@@ -121,14 +134,19 @@ pub const Live2dAvatar = struct {
     lip_sync: LipSyncHandoff = .{},
 
     model_doc: ?model_json.Model3Document = null,
+    pose_doc: ?model_json.Pose3Document = null,
     active_motion: ?model_json.Motion3Document = null,
     motion_time_s: f32 = 0.0,
 
     cubism_lib: ?cubism_dyn.Library = null,
     cubism_model: ?cubism_dyn.CubismModel = null,
+    canvas_info: cubism_dyn.CanvasInfo = .{},
     last_cubism_error: ?cubism_dyn.LoadError = null,
     cubism_diagnostics: cubism_dyn.LoadDiagnostics = .{},
 
+    textures: std.ArrayList(png.RgbaImage) = .empty,
+    texture_generation: u64 = 0,
+    all_drawables: std.ArrayList(DrawableMesh) = .empty,
     drawables: std.ArrayList(DrawableMesh) = .empty,
     last_pose: core.avatar.AvatarPoseOutput = .{},
 
@@ -141,11 +159,22 @@ pub const Live2dAvatar = struct {
 
     pub fn deinit(self: *Live2dAvatar) void {
         self.drawables.deinit(self.gpa);
+        self.all_drawables.deinit(self.gpa);
+        self.clearTextures();
+        self.textures.deinit(self.gpa);
         self.expressions.deinit(self.gpa);
         if (self.active_motion) |*m| m.deinit(self.gpa);
+        if (self.pose_doc) |*p| p.deinit(self.gpa);
         if (self.model_doc) |*d| d.deinit(self.gpa);
         if (self.cubism_model) |*cm| cm.deinit(self.gpa);
         if (self.cubism_lib) |*lib| lib.close();
+    }
+
+    fn clearTextures(self: *Live2dAvatar) void {
+        for (self.textures.items) |*img| {
+            img.deinit(self.gpa);
+        }
+        self.textures.clearRetainingCapacity();
     }
 
     pub fn applySettings(self: *Live2dAvatar, settings: *const core.settings.AppSettings) void {
@@ -182,6 +211,12 @@ pub const Live2dAvatar = struct {
         self.model_doc = doc;
     }
 
+    pub fn loadPose3Json(self: *Live2dAvatar, bytes: []const u8) !void {
+        const doc = try model_json.parsePose3(self.gpa, bytes);
+        if (self.pose_doc) |*prev| prev.deinit(self.gpa);
+        self.pose_doc = doc;
+    }
+
     pub fn loadMotion3Json(self: *Live2dAvatar, bytes: []const u8) !void {
         const doc = try model_json.parseMotion3(self.gpa, bytes);
         if (self.active_motion) |*prev| prev.deinit(self.gpa);
@@ -203,6 +238,102 @@ pub const Live2dAvatar = struct {
         const cm = try cubism_dyn.CubismModel.initFromMocBytes(self.gpa, &lib.api, moc_bytes);
         if (self.cubism_model) |*prev| prev.deinit(self.gpa);
         self.cubism_model = cm;
+        self.drawables.clearRetainingCapacity();
+        self.all_drawables.clearRetainingCapacity();
+        self.canvas_info = cm.readCanvasInfo();
+        self.model_width = self.canvas_info.width * self.canvas_info.pixels_per_unit;
+        self.model_height = self.canvas_info.height * self.canvas_info.pixels_per_unit;
+    }
+
+    pub fn loadModelFromFile(self: *Live2dAvatar, io: std.Io, model3_path: []const u8) !void {
+        const cwd = std.Io.Dir.cwd();
+        const model_bytes = try cwd.readFileAlloc(io, model3_path, self.gpa, .limited(8 * 1024 * 1024));
+        defer self.gpa.free(model_bytes);
+
+        try self.loadModel3Json(model_bytes);
+        if (self.pose_doc) |*prev| {
+            prev.deinit(self.gpa);
+            self.pose_doc = null;
+        }
+        if (self.active_motion) |*prev| {
+            prev.deinit(self.gpa);
+            self.active_motion = null;
+        }
+        self.expressions.clear(self.gpa);
+
+        _ = self.tryLoadCubismCore(null);
+        const doc = &(self.model_doc orelse return error.MissingModelDocument);
+
+        if (doc.moc) |moc_ref| {
+            const moc_path = try model_json.resolveSiblingPath(self.gpa, model3_path, moc_ref);
+            defer self.gpa.free(moc_path);
+            const moc_bytes = try cwd.readFileAlloc(io, moc_path, self.gpa, .limited(64 * 1024 * 1024));
+            defer self.gpa.free(moc_bytes);
+            try self.loadMocBytes(moc_bytes);
+        } else {
+            return error.MissingMocReference;
+        }
+
+        if (doc.pose) |pose_ref| {
+            const pose_path = try model_json.resolveSiblingPath(self.gpa, model3_path, pose_ref);
+            defer self.gpa.free(pose_path);
+            if (cwd.readFileAlloc(io, pose_path, self.gpa, .limited(2 * 1024 * 1024))) |pose_bytes| {
+                defer self.gpa.free(pose_bytes);
+                self.loadPose3Json(pose_bytes) catch {};
+            } else |_| {}
+        }
+
+        for (doc.expressions.items) |exp_ref| {
+            const exp_path = try model_json.resolveSiblingPath(self.gpa, model3_path, exp_ref.file);
+            defer self.gpa.free(exp_path);
+            if (cwd.readFileAlloc(io, exp_path, self.gpa, .limited(2 * 1024 * 1024))) |exp_bytes| {
+                defer self.gpa.free(exp_bytes);
+                self.loadExp3Json(exp_ref.name, exp_ref.file, exp_bytes) catch {};
+            } else |_| {}
+        }
+
+        if (selectIdleMotionRef(doc.motions.items)) |mot_ref| {
+            const mot_path = try model_json.resolveSiblingPath(self.gpa, model3_path, mot_ref.file);
+            defer self.gpa.free(mot_path);
+            if (cwd.readFileAlloc(io, mot_path, self.gpa, .limited(8 * 1024 * 1024))) |mot_bytes| {
+                defer self.gpa.free(mot_bytes);
+                if (self.loadMotion3Json(mot_bytes)) |_| {
+                    if (self.active_motion) |*mot| {
+                        mot.loop = true;
+                    }
+                } else |_| {}
+            } else |_| {}
+        }
+
+        var next_textures: std.ArrayList(png.RgbaImage) = .empty;
+        errdefer {
+            for (next_textures.items) |*img| img.deinit(self.gpa);
+            next_textures.deinit(self.gpa);
+        }
+        for (doc.textures.items) |tex_ref| {
+            const tex_path = try model_json.resolveSiblingPath(self.gpa, model3_path, tex_ref);
+            defer self.gpa.free(tex_path);
+            const tex_bytes = try cwd.readFileAlloc(io, tex_path, self.gpa, .limited(64 * 1024 * 1024));
+            defer self.gpa.free(tex_bytes);
+            const decoded = try png.decodeRgba(self.gpa, tex_bytes, true);
+            try next_textures.append(self.gpa, decoded);
+        }
+
+        self.clearTextures();
+        self.textures.deinit(self.gpa);
+        self.textures = next_textures;
+        self.texture_generation +%= 1;
+    }
+
+    pub fn renderScene(self: *const Live2dAvatar) RenderScene {
+        return .{
+            .drawables = self.drawables.items,
+            .all_drawables = self.all_drawables.items,
+            .textures = self.textures.items,
+            .texture_generation = self.texture_generation,
+            .canvas = self.canvas_info,
+            .using_cubism_core = self.cubism_model != null,
+        };
     }
 
     pub fn fitToViewport(self: *const Live2dAvatar, offset_y_factor: f32) spring.FitModelResult {
@@ -377,9 +508,32 @@ pub const Live2dAvatar = struct {
         self.last_pose = pose;
 
         var using_core = false;
+        self.all_drawables.clearRetainingCapacity();
         self.drawables.clearRetainingCapacity();
         if (self.cubism_model) |*cm| {
             using_core = true;
+            cm.resetParametersToDefault();
+
+            if (self.active_motion) |*mot| {
+                const t = mot.sampleTime(self.motion_time_s);
+                for (mot.curves) |*curve| {
+                    const val = curve.evaluate(t);
+                    switch (curve.target) {
+                        .parameter => cm.setParameterById(curve.id, val),
+                        .part_opacity => cm.setPartOpacityById(curve.id, val),
+                        else => {},
+                    }
+                }
+            }
+
+            if (self.pose_doc) |*pose_doc| {
+                for (pose_doc.groups) |group| {
+                    for (group.part_ids, 0..) |part_id, pi| {
+                        cm.setPartOpacityById(part_id, if (pi == 0) 1.0 else 0.0);
+                    }
+                }
+            }
+
             cm.setParameterById("ParamAngleX", pose.head_x * 30.0);
             cm.setParameterById("ParamAngleY", pose.head_y * 30.0);
             cm.setParameterById("ParamAngleZ", pose.head_z * 30.0);
@@ -401,6 +555,10 @@ pub const Live2dAvatar = struct {
             cm.setParameterById("ParamMouthForm", emo.mouth_form);
             cm.setParameterById("ParamCheek", emo.cheek);
             cm.setParameterById("ParamBreath", pose.breath);
+            const hair_sway = core.avatar.clampRange(-pose.head_z * 0.35 - pose.head_x * 0.15, -1.0, 1.0);
+            cm.setParameterById("ParamHairFront", cm.getParameterById("ParamHairFront") + hair_sway);
+            cm.setParameterById("ParamHairBack", cm.getParameterById("ParamHairBack") + hair_sway * 1.15);
+            cm.setParameterById("ParamHairAhoge", cm.getParameterById("ParamHairAhoge") + hair_sway * 0.8);
             if (self.cubismParameterAccess()) |access| {
                 self.expressions.apply(access);
             }
@@ -409,7 +567,6 @@ pub const Live2dAvatar = struct {
 
             const d_count = cm.drawableCount();
             for (0..d_count) |idx| {
-                if (!cm.drawableIsVisible(idx)) continue;
                 const cflags = cm.drawableConstantFlags(idx);
                 const blend: DrawableBlendMode = if ((cflags & cubism_dyn.constant_flags.blend_additive) != 0)
                     .additive
@@ -417,18 +574,29 @@ pub const Live2dAvatar = struct {
                     .multiplicative
                 else
                     .normal;
-
-                try self.drawables.append(self.gpa, .{
+                const mc = cm.drawableMultiplyColor(idx);
+                const opacity = cm.drawableOpacity(idx);
+                const positions = cm.drawablePositions(idx);
+                const uvs = cm.drawableUvs(idx);
+                const indices = cm.drawableIndices(idx);
+                const mesh: DrawableMesh = .{
                     .drawable_index = idx,
                     .texture_index = cm.drawableTextureIndex(idx),
                     .render_order = cm.drawableRenderOrder(idx),
-                    .opacity = cm.drawableOpacity(idx),
+                    .opacity = opacity,
                     .blend_mode = blend,
                     .double_sided = (cflags & cubism_dyn.constant_flags.is_double_sided) != 0,
-                    .positions = cm.drawablePositions(idx),
-                    .uvs = cm.drawableUvs(idx),
-                    .indices = cm.drawableIndices(idx),
-                });
+                    .is_inverted_mask = (cflags & cubism_dyn.constant_flags.is_inverted_mask) != 0,
+                    .masks = cm.drawableMasks(idx),
+                    .multiply_color = .{ mc.x, mc.y, mc.z, mc.w },
+                    .positions = positions,
+                    .uvs = uvs,
+                    .indices = indices,
+                };
+                try self.all_drawables.append(self.gpa, mesh);
+                if (!cm.drawableIsVisible(idx)) continue;
+                if (opacity <= 0.001 or positions.len == 0 or indices.len < 3) continue;
+                try self.drawables.append(self.gpa, mesh);
             }
             sortDrawablesByRenderOrder(self.drawables.items);
         }
@@ -467,6 +635,14 @@ pub const Live2dAvatar = struct {
         };
     }
 };
+
+fn selectIdleMotionRef(motions: []const model_json.Model3MotionRef) ?model_json.Model3MotionRef {
+    for (motions) |m| {
+        if (std.ascii.eqlIgnoreCase(m.group, "Idle")) return m;
+    }
+    if (motions.len > 0) return motions[0];
+    return null;
+}
 
 fn pointerSide(px: f32, viewport_width: f32) f32 {
     const w = @max(1.0, if (std.math.isFinite(viewport_width)) viewport_width else 360.0);

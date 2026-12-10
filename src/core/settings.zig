@@ -20,6 +20,14 @@ pub const AcpProtocolPreference = enum {
 
 pub const path_capacity: usize = 256;
 
+fn copyBoundedString(buf: *[path_capacity]u8, out_len: *usize, value: []const u8) void {
+    const len = @min(value.len, buf.len);
+    if (len > 0 and value.ptr != @as([*]const u8, buf)) {
+        std.mem.copyForwards(u8, buf[0..len], value[0..len]);
+    }
+    out_len.* = len;
+}
+
 pub const ModelSettings = struct {
     kind: avatar.AvatarModelType = .live2d,
     model_path_buf: [path_capacity]u8 = @splat(0),
@@ -38,9 +46,7 @@ pub const ModelSettings = struct {
     }
 
     pub fn setModelPath(self: *ModelSettings, path: []const u8) void {
-        const len = @min(path.len, self.model_path_buf.len);
-        @memcpy(self.model_path_buf[0..len], path[0..len]);
-        self.model_path_len = len;
+        copyBoundedString(&self.model_path_buf, &self.model_path_len, path);
     }
 
     pub fn cubismLibPath(self: *const ModelSettings) []const u8 {
@@ -49,9 +55,7 @@ pub const ModelSettings = struct {
     }
 
     pub fn setCubismLibPath(self: *ModelSettings, path: []const u8) void {
-        const len = @min(path.len, self.cubism_lib_buf.len);
-        @memcpy(self.cubism_lib_buf[0..len], path[0..len]);
-        self.cubism_lib_len = len;
+        copyBoundedString(&self.cubism_lib_buf, &self.cubism_lib_len, path);
     }
 };
 
@@ -104,9 +108,7 @@ pub const AcpSettings = struct {
     }
 
     pub fn setCommand(self: *AcpSettings, cmd: []const u8) void {
-        const len = @min(cmd.len, self.command_buf.len);
-        @memcpy(self.command_buf[0..len], cmd[0..len]);
-        self.command_len = len;
+        copyBoundedString(&self.command_buf, &self.command_len, cmd);
     }
 
     pub fn cwd(self: *const AcpSettings) []const u8 {
@@ -115,9 +117,7 @@ pub const AcpSettings = struct {
     }
 
     pub fn setCwd(self: *AcpSettings, dir: []const u8) void {
-        const len = @min(dir.len, self.cwd_buf.len);
-        @memcpy(self.cwd_buf[0..len], dir[0..len]);
-        self.cwd_len = len;
+        copyBoundedString(&self.cwd_buf, &self.cwd_len, dir);
     }
 };
 

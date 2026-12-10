@@ -867,10 +867,89 @@ fn jsonGetFloat(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     };
 }
 
-fn baseStem(path: []const u8) []const u8 {
+pub fn baseStem(path: []const u8) []const u8 {
     const after_slash = if (std.mem.lastIndexOfAny(u8, path, "/\\")) |idx| path[idx + 1 ..] else path;
     if (std.mem.indexOfScalar(u8, after_slash, '.')) |dot| return after_slash[0..dot];
     return after_slash;
+}
+
+pub fn resolveSiblingPath(gpa: std.mem.Allocator, base_file_path: []const u8, relative_ref: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(relative_ref)) {
+        return gpa.dupe(u8, relative_ref);
+    }
+    if (std.fs.path.dirname(base_file_path)) |dir| {
+        if (dir.len > 0) {
+            return std.fs.path.join(gpa, &.{ dir, relative_ref });
+        }
+    }
+    return gpa.dupe(u8, relative_ref);
+}
+
+pub const Pose3Group = struct {
+    part_ids: [][]u8,
+
+    pub fn deinit(self: *Pose3Group, gpa: std.mem.Allocator) void {
+        for (self.part_ids) |id| {
+            gpa.free(id);
+        }
+        gpa.free(self.part_ids);
+    }
+};
+
+pub const Pose3Document = struct {
+    fade_in_time: f32 = 0.5,
+    groups: []Pose3Group,
+
+    pub fn deinit(self: *Pose3Document, gpa: std.mem.Allocator) void {
+        for (self.groups) |*g| {
+            g.deinit(gpa);
+        }
+        gpa.free(self.groups);
+    }
+};
+
+const RawPose3Entry = struct {
+    Id: ?[]const u8 = null,
+};
+
+const RawPose3 = struct {
+    FadeInTime: f32 = 0.5,
+    Groups: ?[]const []const RawPose3Entry = null,
+};
+
+pub fn parsePose3(gpa: std.mem.Allocator, bytes: []const u8) !Pose3Document {
+    const parsed = try std.json.parseFromSlice(RawPose3, gpa, bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+
+    const raw_groups = parsed.value.Groups orelse &[_][]const RawPose3Entry{};
+    const groups = try gpa.alloc(Pose3Group, raw_groups.len);
+    var built_groups: usize = 0;
+    errdefer {
+        for (groups[0..built_groups]) |*g| g.deinit(gpa);
+        gpa.free(groups);
+    }
+
+    for (raw_groups, 0..) |rg, gi| {
+        var ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ids.items) |id| gpa.free(id);
+            ids.deinit(gpa);
+        }
+        for (rg) |entry| {
+            const raw_id = entry.Id orelse continue;
+            if (raw_id.len == 0) continue;
+            try ids.append(gpa, try gpa.dupe(u8, raw_id));
+        }
+        groups[gi] = .{ .part_ids = try ids.toOwnedSlice(gpa) };
+        built_groups += 1;
+    }
+
+    return .{
+        .fade_in_time = core.avatar.clampRange(parsed.value.FadeInTime, 0.0, 10.0),
+        .groups = groups,
+    };
 }
 
 fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
@@ -944,6 +1023,30 @@ test "archive path resolution and validator detect valid models, missing files, 
             } else {
                 try std.testing.expectEqual(ValidationStatus.invalid, report.status);
             }
+        }
+    }.property, .{});
+}
+
+test "parsePose3 and resolveSiblingPath handle Hiyori arm groups and absolute or relative paths" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const pose_bytes =
+                \\{"Type":"Live2D Pose","FadeInTime":0.5,"Groups":[[{"Id":"PartArmA","Link":[]},{"Id":"PartArmB","Link":[]}]]}
+            ;
+            var pose_doc = try parsePose3(gpa, pose_bytes);
+            defer pose_doc.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, 1), pose_doc.groups.len);
+            try std.testing.expectEqual(@as(usize, 2), pose_doc.groups[0].part_ids.len);
+            try std.testing.expectEqualStrings("PartArmA", pose_doc.groups[0].part_ids[0]);
+            try std.testing.expectEqualStrings("PartArmB", pose_doc.groups[0].part_ids[1]);
+
+            const use_abs = smith.value(bool);
+            const base = if (use_abs) "/opt/models/Hiyori/Hiyori.model3.json" else "assets/live2d/Hiyori/Hiyori.model3.json";
+            const expected = if (use_abs) "/opt/models/Hiyori/Hiyori.2048/texture_00.png" else "assets/live2d/Hiyori/Hiyori.2048/texture_00.png";
+            const resolved = try resolveSiblingPath(gpa, base, "Hiyori.2048/texture_00.png");
+            defer gpa.free(resolved);
+            try std.testing.expectEqualStrings(expected, resolved);
         }
     }.property, .{});
 }

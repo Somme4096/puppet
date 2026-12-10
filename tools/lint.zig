@@ -113,6 +113,9 @@ fn lintRepository(arena: std.mem.Allocator, io: Io, violations: *std.ArrayList(V
 }
 
 pub fn isIgnoredPath(path: []const u8) bool {
+    if (std.mem.eql(u8, path, "assets/live2d") or std.mem.startsWith(u8, path, "assets/live2d/")) {
+        return true;
+    }
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".git")) return true;
