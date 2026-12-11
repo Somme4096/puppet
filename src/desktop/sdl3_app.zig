@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
@@ -427,6 +428,36 @@ pub fn computeDisplayScaledWindowSize(
     };
 }
 
+pub fn preferredVideoDriverHint(
+    os_tag: std.Target.Os.Tag,
+    explicit_driver: ?[]const u8,
+    display_env: ?[]const u8,
+) ?[:0]const u8 {
+    if (os_tag != .linux) return null;
+    if (explicit_driver) |drv| {
+        if (std.mem.trim(u8, drv, " \t\r\n").len > 0) return null;
+    }
+    if (display_env) |disp| {
+        if (std.mem.trim(u8, disp, " \t\r\n").len > 0) return "x11,wayland";
+    }
+    return null;
+}
+
+fn getenvSlice(name: [:0]const u8) ?[]const u8 {
+    if (comptime builtin.link_libc) {
+        if (std.c.getenv(name.ptr)) |raw| {
+            return std.mem.span(raw);
+        }
+    }
+    return null;
+}
+
+pub fn isPointInsideWindow(x: f32, y: f32, win_w: f32, win_h: f32) bool {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+    if (!std.math.isFinite(win_w) or !std.math.isFinite(win_h) or win_w <= 0.0 or win_h <= 0.0) return false;
+    return x >= 0.0 and y >= 0.0 and x < win_w and y < win_h;
+}
+
 pub fn resolveCursorGazeState(
     is_wayland: bool,
     cursor_inside_window: bool,
@@ -439,6 +470,128 @@ pub fn resolveCursorGazeState(
     if (is_wayland and !cursor_inside_window) return false;
     return (now_ms -| last_move_ms) <= timeout_ms;
 }
+
+pub const CursorTracker = struct {
+    is_wayland: bool = false,
+    inside_window: bool = false,
+    has_sample: bool = false,
+    has_global_sample: bool = false,
+    last_global_x: f32 = 0.0,
+    last_global_y: f32 = 0.0,
+    last_x: f32 = 0.0,
+    last_y: f32 = 0.0,
+    last_move_ms: u64 = 0,
+
+    pub fn seedGlobal(self: *CursorTracker, gx: f32, gy: f32) void {
+        if (!std.math.isFinite(gx) or !std.math.isFinite(gy)) return;
+        self.last_global_x = gx;
+        self.last_global_y = gy;
+        self.has_global_sample = true;
+    }
+
+    pub fn onWindowEnter(self: *CursorTracker, local_x: f32, local_y: f32, now_ms: u64) void {
+        if (!std.math.isFinite(local_x) or !std.math.isFinite(local_y)) return;
+        self.inside_window = true;
+        self.last_x = local_x;
+        self.last_y = local_y;
+        self.has_sample = true;
+        self.last_move_ms = now_ms;
+    }
+
+    pub fn onLocalPointer(self: *CursorTracker, local_x: f32, local_y: f32, win_w: f32, win_h: f32, now_ms: u64) void {
+        if (!std.math.isFinite(local_x) or !std.math.isFinite(local_y)) return;
+        self.inside_window = if (self.is_wayland) true else isPointInsideWindow(local_x, local_y, win_w, win_h);
+        self.last_x = local_x;
+        self.last_y = local_y;
+        self.has_sample = true;
+        self.last_move_ms = now_ms;
+    }
+
+    pub fn onWindowLeave(self: *CursorTracker) void {
+        self.inside_window = false;
+    }
+
+    pub fn poll(
+        self: *CursorTracker,
+        local_pos: ?[2]f32,
+        global_pos: ?[2]f32,
+        window_pos: ?[2]i32,
+        now_ms: u64,
+    ) bool {
+        var moved = false;
+        if (self.inside_window) {
+            if (local_pos) |lp| {
+                if (std.math.isFinite(lp[0]) and std.math.isFinite(lp[1])) {
+                    if (!self.has_sample or @abs(lp[0] - self.last_x) > 0.5 or @abs(lp[1] - self.last_y) > 0.5) {
+                        self.last_x = lp[0];
+                        self.last_y = lp[1];
+                        self.has_sample = true;
+                        self.last_move_ms = now_ms;
+                        moved = true;
+                    }
+                }
+            }
+        }
+        if (!self.is_wayland) {
+            if (global_pos) |gp| {
+                if (std.math.isFinite(gp[0]) and std.math.isFinite(gp[1])) {
+                    if (!self.has_global_sample) {
+                        self.last_global_x = gp[0];
+                        self.last_global_y = gp[1];
+                        self.has_global_sample = true;
+                    } else if (@abs(gp[0] - self.last_global_x) > 0.5 or @abs(gp[1] - self.last_global_y) > 0.5) {
+                        self.last_global_x = gp[0];
+                        self.last_global_y = gp[1];
+                        if (!self.inside_window) {
+                            if (window_pos) |wp| {
+                                self.last_x = gp[0] - @as(f32, @floatFromInt(wp[0]));
+                                self.last_y = gp[1] - @as(f32, @floatFromInt(wp[1]));
+                                self.has_sample = true;
+                                self.last_move_ms = now_ms;
+                                moved = true;
+                            }
+                        } else {
+                            self.has_sample = true;
+                            self.last_move_ms = now_ms;
+                            moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        return moved;
+    }
+
+    pub fn resolveGaze(
+        self: *const CursorTracker,
+        now_ms: u64,
+        timeout_ms: u64,
+        win_w: f32,
+        win_h: f32,
+        tf_opt: ?Live2dStageTransform,
+        canvas: live2d.cubism_dyn.CanvasInfo,
+    ) core.avatar.GazeTarget {
+        const active = resolveCursorGazeState(
+            self.is_wayland,
+            self.inside_window,
+            self.has_sample,
+            now_ms,
+            self.last_move_ms,
+            timeout_ms,
+        );
+        if (!active) {
+            return .{ .active = false };
+        }
+        return computeCursorGazeFromStage(
+            self.last_x,
+            self.last_y,
+            win_w,
+            win_h,
+            tf_opt,
+            canvas,
+        );
+    }
+};
 
 pub fn computeCursorGazeFromStage(
     cursor_x: f32,
@@ -577,17 +730,14 @@ pub const DesktopApp = struct {
     blend_mask_inverted: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
     blend_mul_premultiplied: abi.SDL_BlendMode = abi.SDL_BLENDMODE_MUL,
     is_wayland: bool = false,
-    cursor_inside_window: bool = false,
-    has_cursor_sample: bool = false,
-    last_cursor_x: f32 = 0.0,
-    last_cursor_y: f32 = 0.0,
-    last_cursor_move_ms: u64 = 0,
+    cursor_tracker: CursorTracker = .{},
     last_stage_transform: ?Live2dStageTransform = null,
     last_canvas_info: live2d.cubism_dyn.CanvasInfo = .{},
     last_applied_win_w: u32 = 0,
     last_applied_win_h: u32 = 0,
     last_applied_pos_x: i32 = 0,
     last_applied_pos_y: i32 = 0,
+    last_applied_click_through: bool = false,
     cursor_gaze: core.avatar.GazeTarget = .{},
     pointer_events: std.ArrayList(AvatarPointerEvent) = .empty,
     avatar_pointer_down: bool = false,
@@ -606,7 +756,21 @@ pub const DesktopApp = struct {
         var lib = try abi.Library.openWithPath(config.sdl_path);
         errdefer lib.close();
 
-        if (!lib.syms.SDL_Init(abi.SDL_INIT_VIDEO | abi.SDL_INIT_EVENTS)) {
+        const existing_hint: ?[]const u8 = if (lib.syms.SDL_GetHint(abi.SDL_HINT_VIDEO_DRIVER)) |h|
+            std.mem.span(h)
+        else
+            getenvSlice(abi.SDL_HINT_VIDEO_DRIVER);
+        const applied_driver_hint = if (preferredVideoDriverHint(builtin.os.tag, existing_hint, getenvSlice("DISPLAY"))) |hint|
+            lib.syms.SDL_SetHint(abi.SDL_HINT_VIDEO_DRIVER, hint)
+        else
+            false;
+
+        var sdl_inited = lib.syms.SDL_Init(abi.SDL_INIT_VIDEO | abi.SDL_INIT_EVENTS);
+        if (!sdl_inited and applied_driver_hint) {
+            _ = lib.syms.SDL_ResetHint(abi.SDL_HINT_VIDEO_DRIVER);
+            sdl_inited = lib.syms.SDL_Init(abi.SDL_INIT_VIDEO | abi.SDL_INIT_EVENTS);
+        }
+        if (!sdl_inited) {
             return error.SdlInitFailed;
         }
         errdefer lib.syms.SDL_Quit();
@@ -688,6 +852,7 @@ pub const DesktopApp = struct {
             .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
             .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
             .is_wayland = is_wayland,
+            .cursor_tracker = .{ .is_wayland = is_wayland },
             .last_applied_win_w = settings.window.width,
             .last_applied_win_h = settings.window.height,
             .last_applied_pos_x = settings.window.pos_x,
@@ -696,11 +861,33 @@ pub const DesktopApp = struct {
             .config = config,
         };
 
+        if (!is_wayland) {
+            var init_gx: f32 = 0.0;
+            var init_gy: f32 = 0.0;
+            _ = app.lib.syms.SDL_GetGlobalMouseState(&init_gx, &init_gy);
+            app.cursor_tracker.seedGlobal(init_gx, init_gy);
+        }
         _ = app.lib.syms.SDL_SetWindowHitTest(win, hitTestCallback, &app.hit_state);
+        if (settings.window.click_through) {
+            app.applyClickThroughShape(true);
+        }
         if (config.enable_gpu_probe) {
             app.gpu_probe = probeGpu(&app.lib);
         }
         return app;
+    }
+
+    fn applyClickThroughShape(self: *DesktopApp, click_through: bool) void {
+        if (click_through) {
+            if (self.lib.syms.SDL_CreateSurface(1, 1, abi.SDL_PIXELFORMAT_RGBA32)) |surf| {
+                defer self.lib.syms.SDL_DestroySurface(surf);
+                _ = self.lib.syms.SDL_ClearSurface(surf, 0.0, 0.0, 0.0, 0.0);
+                _ = self.lib.syms.SDL_SetWindowShape(self.avatar_window, surf);
+            }
+        } else {
+            _ = self.lib.syms.SDL_SetWindowShape(self.avatar_window, null);
+        }
+        self.last_applied_click_through = click_through;
     }
 
     pub fn deinit(self: *DesktopApp) void {
@@ -840,53 +1027,37 @@ pub const DesktopApp = struct {
     }
 
     fn updateCursorGaze(self: *DesktopApp, now_ms: u64) void {
+        var local_pos: ?[2]f32 = null;
+        if (self.cursor_tracker.inside_window) {
+            var mx: f32 = 0.0;
+            var my: f32 = 0.0;
+            _ = self.lib.syms.SDL_GetMouseState(&mx, &my);
+            local_pos = .{ mx, my };
+        }
+
+        var global_pos: ?[2]f32 = null;
+        var window_pos: ?[2]i32 = null;
         if (!self.is_wayland) {
             var gx: f32 = 0.0;
             var gy: f32 = 0.0;
             _ = self.lib.syms.SDL_GetGlobalMouseState(&gx, &gy);
+            global_pos = .{ gx, gy };
             var wx: c_int = 0;
             var wy: c_int = 0;
             if (self.lib.syms.SDL_GetWindowPosition(self.avatar_window, &wx, &wy)) {
-                const rel_x = gx - @as(f32, @floatFromInt(wx));
-                const rel_y = gy - @as(f32, @floatFromInt(wy));
-                if (!self.has_cursor_sample or @abs(rel_x - self.last_cursor_x) > 0.5 or @abs(rel_y - self.last_cursor_y) > 0.5) {
-                    self.last_cursor_x = rel_x;
-                    self.last_cursor_y = rel_y;
-                    self.has_cursor_sample = true;
-                    self.last_cursor_move_ms = now_ms;
-                    self.pacer.markActivity(now_ms);
-                }
-            }
-        } else if (self.cursor_inside_window) {
-            var mx: f32 = 0.0;
-            var my: f32 = 0.0;
-            _ = self.lib.syms.SDL_GetMouseState(&mx, &my);
-            if (!self.has_cursor_sample or @abs(mx - self.last_cursor_x) > 0.5 or @abs(my - self.last_cursor_y) > 0.5) {
-                self.last_cursor_x = mx;
-                self.last_cursor_y = my;
-                self.has_cursor_sample = true;
-                self.last_cursor_move_ms = now_ms;
-                self.pacer.markActivity(now_ms);
+                window_pos = .{ @intCast(wx), @intCast(wy) };
             }
         }
 
-        const active = resolveCursorGazeState(
-            self.is_wayland,
-            self.cursor_inside_window,
-            self.has_cursor_sample,
-            now_ms,
-            self.last_cursor_move_ms,
-            1000,
-        );
-        if (!active) {
-            self.cursor_gaze = .{ .active = false };
-            return;
+        if (self.cursor_tracker.poll(local_pos, global_pos, window_pos, now_ms)) {
+            self.pacer.markActivity(now_ms);
         }
+
         const w: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.width));
         const h: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.height));
-        self.cursor_gaze = computeCursorGazeFromStage(
-            self.last_cursor_x,
-            self.last_cursor_y,
+        self.cursor_gaze = self.cursor_tracker.resolveGaze(
+            now_ms,
+            1000,
             w,
             h,
             self.last_stage_transform,
@@ -896,6 +1067,8 @@ pub const DesktopApp = struct {
 
     fn handleSdlEvent(self: *DesktopApp, ev: *const abi.SDL_Event) void {
         const now_ms = self.lib.syms.SDL_GetTicks();
+        const win_w: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.width));
+        const win_h: f32 = @floatFromInt(@max(@as(u32, 1), self.settings.window.height));
         switch (ev.type) {
             abi.SDL_EVENT_QUIT => {
                 self.running = false;
@@ -919,26 +1092,44 @@ pub const DesktopApp = struct {
                     self.pacer.setWindowState(self.pacer.minimized, true, self.pacer.fullscreen_app_active);
                 }
             },
+            abi.SDL_EVENT_WINDOW_FOCUS_LOST => {
+                if (ev.window.windowID == self.avatar_window_id and self.avatar_pointer_down) {
+                    self.avatar_pointer_down = false;
+                    self.pointer_events.append(self.gpa, .{ .kind = .cancel }) catch {};
+                }
+            },
             abi.SDL_EVENT_WINDOW_MOUSE_ENTER => {
                 if (ev.window.windowID == self.avatar_window_id) {
-                    self.cursor_inside_window = true;
                     var mx: f32 = 0.0;
                     var my: f32 = 0.0;
                     _ = self.lib.syms.SDL_GetMouseState(&mx, &my);
-                    self.last_cursor_x = mx;
-                    self.last_cursor_y = my;
-                    self.has_cursor_sample = true;
-                    self.last_cursor_move_ms = now_ms;
+                    self.cursor_tracker.onWindowEnter(mx, my, now_ms);
                     self.pacer.markActivity(now_ms);
                 }
             },
             abi.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
                 if (ev.window.windowID == self.avatar_window_id) {
-                    self.cursor_inside_window = false;
-                    self.cursor_gaze = .{ .active = false };
-                    self.avatar_pointer_down = false;
-                    self.pointer_events.append(self.gpa, .{ .kind = .cancel }) catch {};
+                    self.cursor_tracker.onWindowLeave();
+                    if (self.is_wayland) {
+                        self.cursor_gaze = .{ .active = false };
+                    }
+                    if (self.avatar_pointer_down) {
+                        const captured = (self.lib.syms.SDL_GetWindowFlags(self.avatar_window) & abi.SDL_WINDOW_MOUSE_CAPTURE) != 0;
+                        if (!captured) {
+                            self.avatar_pointer_down = false;
+                            self.pointer_events.append(self.gpa, .{ .kind = .cancel }) catch {};
+                        }
+                    }
                 }
+            },
+            abi.SDL_EVENT_WINDOW_MOVED => {
+                if (ev.window.windowID == self.avatar_window_id and !self.is_wayland) {
+                    self.settings.window.pos_x = ev.window.data1;
+                    self.settings.window.pos_y = ev.window.data2;
+                    self.last_applied_pos_x = ev.window.data1;
+                    self.last_applied_pos_y = ev.window.data2;
+                }
+                self.pacer.markActivity(now_ms);
             },
             abi.SDL_EVENT_WINDOW_RESIZED, abi.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
                 if (ev.window.windowID == self.avatar_window_id) {
@@ -958,11 +1149,7 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_MOUSE_MOTION => {
                 self.pacer.markActivity(now_ms);
                 if (ev.motion.windowID == self.avatar_window_id) {
-                    self.cursor_inside_window = true;
-                    self.last_cursor_x = ev.motion.x;
-                    self.last_cursor_y = ev.motion.y;
-                    self.has_cursor_sample = true;
-                    self.last_cursor_move_ms = now_ms;
+                    self.cursor_tracker.onLocalPointer(ev.motion.x, ev.motion.y, win_w, win_h, now_ms);
                     if (self.avatar_pointer_down) {
                         self.pointer_events.append(self.gpa, .{
                             .kind = .move,
@@ -976,11 +1163,7 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_MOUSE_BUTTON_DOWN => {
                 self.pacer.markActivity(now_ms);
                 if (ev.button.windowID == self.avatar_window_id) {
-                    self.cursor_inside_window = true;
-                    self.last_cursor_x = ev.button.x;
-                    self.last_cursor_y = ev.button.y;
-                    self.has_cursor_sample = true;
-                    self.last_cursor_move_ms = now_ms;
+                    self.cursor_tracker.onLocalPointer(ev.button.x, ev.button.y, win_w, win_h, now_ms);
                     if (ev.button.button == abi.SDL_BUTTON_LEFT) {
                         self.avatar_pointer_down = true;
                         self.pointer_events.append(self.gpa, .{
@@ -995,11 +1178,7 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_MOUSE_BUTTON_UP => {
                 self.pacer.markActivity(now_ms);
                 if (ev.button.windowID == self.avatar_window_id) {
-                    self.cursor_inside_window = true;
-                    self.last_cursor_x = ev.button.x;
-                    self.last_cursor_y = ev.button.y;
-                    self.has_cursor_sample = true;
-                    self.last_cursor_move_ms = now_ms;
+                    self.cursor_tracker.onLocalPointer(ev.button.x, ev.button.y, win_w, win_h, now_ms);
                     if (ev.button.button == abi.SDL_BUTTON_LEFT) {
                         self.avatar_pointer_down = false;
                         self.pointer_events.append(self.gpa, .{
@@ -1230,7 +1409,7 @@ pub const DesktopApp = struct {
         self.hit_state = .{
             .width = win_w,
             .height = win_h,
-            .click_through = if (self.is_wayland) false else self.settings.window.click_through,
+            .click_through = self.settings.window.click_through,
             .alpha_threshold = self.settings.window.alpha_threshold,
             .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, win_w, win_h),
             .custom_mesh_only = true,
@@ -1244,6 +1423,9 @@ pub const DesktopApp = struct {
         _ = self.lib.syms.SDL_SetWindowAlwaysOnTop(self.avatar_window, self.settings.window.always_on_top);
         _ = self.lib.syms.SDL_SetWindowBordered(self.avatar_window, !self.settings.window.borderless);
         _ = self.lib.syms.SDL_SetWindowOpacity(self.avatar_window, self.settings.window.opacity);
+        if (self.settings.window.click_through != self.last_applied_click_through) {
+            self.applyClickThroughShape(self.settings.window.click_through);
+        }
         if (self.settings.window.pos_x != self.last_applied_pos_x or
             self.settings.window.pos_y != self.last_applied_pos_y)
         {
@@ -1465,4 +1647,162 @@ test "HitTestState classifies frameless resize edges and interior normal regions
             try std.testing.expectEqual(abi.SDL_HitTestResult.normal, hit.classifyHitTest(@intFromFloat(ww * 0.5), @intFromFloat(wh * 0.5)));
         }
     }.property, .{});
+}
+
+test "preferredVideoDriverHint and CursorTracker track outside window borders on GNOME XWayland without regressions" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            try std.testing.expectEqualStrings("x11,wayland", preferredVideoDriverHint(.linux, null, ":0").?);
+            try std.testing.expectEqualStrings("x11,wayland", preferredVideoDriverHint(.linux, "  ", ":1").?);
+            try std.testing.expect(preferredVideoDriverHint(.linux, "wayland", ":0") == null);
+            try std.testing.expect(preferredVideoDriverHint(.linux, "x11", ":0") == null);
+            try std.testing.expect(preferredVideoDriverHint(.linux, null, null) == null);
+            try std.testing.expect(preferredVideoDriverHint(.linux, null, "") == null);
+            try std.testing.expect(preferredVideoDriverHint(.macos, null, ":0") == null);
+            try std.testing.expect(preferredVideoDriverHint(.windows, null, ":0") == null);
+
+            const canvas: live2d.cubism_dyn.CanvasInfo = .{
+                .width = 1.0,
+                .height = 1.4,
+                .origin_x = 0.5,
+                .origin_y = 0.7,
+                .pixels_per_unit = 1000.0,
+            };
+            const win_w: f32 = 450.0;
+            const win_h: f32 = 600.0;
+            const tf = computeLive2dStageTransform(canvas, win_w, win_h, .{});
+
+            const wx: i32 = smith.valueRangeAtMost(i16, 0, 1200);
+            const wy: i32 = smith.valueRangeAtMost(i16, 0, 900);
+
+            var tracker: CursorTracker = .{ .is_wayland = false };
+            tracker.seedGlobal(3072.0, 1728.0);
+            try std.testing.expect(!tracker.poll(null, .{ 3072.0, 1728.0 }, .{ wx, wy }, 100));
+            try std.testing.expect(!tracker.resolveGaze(100, 1000, win_w, win_h, tf, canvas).active);
+
+            tracker.onWindowEnter(225.0, 200.0, 200);
+            _ = tracker.poll(.{ 225.0, 200.0 }, .{ @as(f32, @floatFromInt(wx)) + 225.0, @as(f32, @floatFromInt(wy)) + 200.0 }, .{ wx, wy }, 200);
+            try std.testing.expect(tracker.resolveGaze(200, 1000, win_w, win_h, tf, canvas).active);
+
+            tracker.onWindowLeave();
+            const exit_hold = tracker.resolveGaze(250, 1000, win_w, win_h, tf, canvas);
+            try std.testing.expect(exit_hold.active);
+
+            const out_dx: f32 = if (smith.value(bool))
+                -@as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 20, 800)))
+            else
+                win_w + @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 20, 800)));
+            const out_dy: f32 = @floatFromInt(smith.valueRangeAtMost(i16, -500, 1100));
+            const out_gx = @as(f32, @floatFromInt(wx)) + out_dx;
+            const out_gy = @as(f32, @floatFromInt(wy)) + out_dy;
+
+            try std.testing.expect(tracker.poll(null, .{ out_gx, out_gy }, .{ wx, wy }, 400));
+            const out_gaze = tracker.resolveGaze(400, 1000, win_w, win_h, tf, canvas);
+            try std.testing.expect(out_gaze.active);
+            if (out_dx < 0.0) {
+                try std.testing.expect(out_gaze.x < 0.0);
+            } else {
+                try std.testing.expect(out_gaze.x > 0.0);
+            }
+
+            try std.testing.expect(!tracker.poll(null, .{ out_gx, out_gy }, .{ wx + 120, wy + 80 }, 1500));
+            try std.testing.expect(!tracker.resolveGaze(1500, 1000, win_w, win_h, tf, canvas).active);
+
+            var wl_tracker: CursorTracker = .{ .is_wayland = true };
+            wl_tracker.onLocalPointer(100.0, 150.0, win_w, win_h, 500);
+            try std.testing.expect(wl_tracker.resolveGaze(600, 1000, win_w, win_h, tf, canvas).active);
+            wl_tracker.onWindowLeave();
+            try std.testing.expect(!wl_tracker.resolveGaze(610, 1000, win_w, win_h, tf, canvas).active);
+        }
+    }.property, .{});
+}
+
+test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and syncs click-through shape" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const mx = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 10, 400)));
+            const my = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 10, 550)));
+            if (abi.Library.open()) |opened| {
+                var lib = opened;
+                defer lib.close();
+                _ = lib.syms.SDL_SetHint(abi.SDL_HINT_VIDEO_DRIVER, "dummy");
+                defer _ = lib.syms.SDL_ResetHint(abi.SDL_HINT_VIDEO_DRIVER);
+
+                var cfg = core.settings.AppSettings.default();
+                cfg.window.width = 450;
+                cfg.window.height = 600;
+                var app = try DesktopApp.init(std.testing.allocator, cfg, .{
+                    .enable_gpu_probe = false,
+                    .auto_size_window = false,
+                });
+                defer app.deinit();
+
+                try std.testing.expect(!app.is_wayland);
+
+                var motion_ev: abi.SDL_Event = std.mem.zeroes(abi.SDL_Event);
+                motion_ev.motion = .{
+                    .type = abi.SDL_EVENT_MOUSE_MOTION,
+                    .reserved = 0,
+                    .timestamp = 0,
+                    .windowID = app.avatar_window_id,
+                    .which = 0,
+                    .state = 0,
+                    .x = mx,
+                    .y = my,
+                    .xrel = 1.0,
+                    .yrel = 1.0,
+                };
+                app.handleSdlEvent(&motion_ev);
+                app.updateCursorGaze(app.lib.syms.SDL_GetTicks());
+                try std.testing.expect(app.cursor_gaze.active);
+
+                var leave_ev: abi.SDL_Event = std.mem.zeroes(abi.SDL_Event);
+                leave_ev.window = .{
+                    .type = abi.SDL_EVENT_WINDOW_MOUSE_LEAVE,
+                    .reserved = 0,
+                    .timestamp = 0,
+                    .windowID = app.avatar_window_id,
+                    .data1 = 0,
+                    .data2 = 0,
+                };
+                app.handleSdlEvent(&leave_ev);
+                try std.testing.expect(!app.cursor_tracker.inside_window);
+                try std.testing.expect(app.cursor_gaze.active);
+                try std.testing.expectEqual(@as(usize, 0), app.pointer_events.items.len);
+
+                var down_ev: abi.SDL_Event = std.mem.zeroes(abi.SDL_Event);
+                down_ev.button = .{
+                    .type = abi.SDL_EVENT_MOUSE_BUTTON_DOWN,
+                    .reserved = 0,
+                    .timestamp = 0,
+                    .windowID = app.avatar_window_id,
+                    .which = 0,
+                    .button = abi.SDL_BUTTON_LEFT,
+                    .down = true,
+                    .clicks = 1,
+                    .padding = 0,
+                    .x = mx,
+                    .y = my,
+                };
+                app.handleSdlEvent(&down_ev);
+                try std.testing.expect(app.avatar_pointer_down);
+                app.handleSdlEvent(&leave_ev);
+                try std.testing.expect(!app.avatar_pointer_down);
+                try std.testing.expectEqual(@as(usize, 2), app.pointer_events.items.len);
+                try std.testing.expectEqual(.cancel, app.pointer_events.items[1].kind);
+
+                app.settings.window.click_through = true;
+                app.applySettingsSync();
+                try std.testing.expect(app.last_applied_click_through);
+                app.settings.window.click_through = false;
+                app.applySettingsSync();
+                try std.testing.expect(!app.last_applied_click_through);
+
+                _ = try app.step(.{}, .neutral, null, null);
+            } else |err| switch (err) {
+                error.MissingSymbol => return err,
+                error.LibraryNotFound => {},
+            }
+        }
+    }.property, .{ .trials = 4 });
 }

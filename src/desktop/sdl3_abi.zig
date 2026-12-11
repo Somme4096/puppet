@@ -141,6 +141,8 @@ pub const SDL_BUTTON_RIGHT: u8 = 3;
 pub const SDL_RENDERER_VSYNC_DISABLED: c_int = 0;
 pub const SDL_RENDERER_VSYNC_ADAPTIVE: c_int = -1;
 
+pub const SDL_HINT_VIDEO_DRIVER: [:0]const u8 = "SDL_VIDEO_DRIVER";
+
 pub const SDL_Window = opaque {};
 pub const SDL_Renderer = opaque {};
 pub const SDL_Texture = opaque {};
@@ -376,6 +378,9 @@ pub const SDL_HitTest = *const fn (
 pub const Symbols = struct {
     SDL_Init: *const fn (flags: SDL_InitFlags) callconv(.c) bool,
     SDL_Quit: *const fn () callconv(.c) void,
+    SDL_SetHint: *const fn (name: [*:0]const u8, value: ?[*:0]const u8) callconv(.c) bool,
+    SDL_GetHint: *const fn (name: [*:0]const u8) callconv(.c) ?[*:0]const u8,
+    SDL_ResetHint: *const fn (name: [*:0]const u8) callconv(.c) bool,
     SDL_GetError: *const fn () callconv(.c) [*:0]const u8,
     SDL_GetTicks: *const fn () callconv(.c) u64,
     SDL_Delay: *const fn (ms: u32) callconv(.c) void,
@@ -395,6 +400,10 @@ pub const Symbols = struct {
     SDL_HideWindow: *const fn (window: *SDL_Window) callconv(.c) bool,
     SDL_RaiseWindow: *const fn (window: *SDL_Window) callconv(.c) bool,
     SDL_SetWindowHitTest: *const fn (window: *SDL_Window, callback: ?SDL_HitTest, callback_data: ?*anyopaque) callconv(.c) bool,
+    SDL_SetWindowShape: *const fn (window: *SDL_Window, shape: ?*SDL_Surface) callconv(.c) bool,
+    SDL_CreateSurface: *const fn (width: c_int, height: c_int, format: SDL_PixelFormat) callconv(.c) ?*SDL_Surface,
+    SDL_DestroySurface: *const fn (surface: *SDL_Surface) callconv(.c) void,
+    SDL_ClearSurface: *const fn (surface: *SDL_Surface, r: f32, g: f32, b: f32, a: f32) callconv(.c) bool,
     SDL_GetCurrentVideoDriver: *const fn () callconv(.c) ?[*:0]const u8,
     SDL_PollEvent: *const fn (event: ?*SDL_Event) callconv(.c) bool,
     SDL_WaitEventTimeout: *const fn (event: ?*SDL_Event, timeoutMS: i32) callconv(.c) bool,
@@ -439,6 +448,7 @@ pub const Symbols = struct {
     SDL_GetWindowPixelDensity: *const fn (window: *SDL_Window) callconv(.c) f32,
     SDL_GetMouseState: *const fn (x: ?*f32, y: ?*f32) callconv(.c) SDL_MouseButtonFlags,
     SDL_GetGlobalMouseState: *const fn (x: ?*f32, y: ?*f32) callconv(.c) SDL_MouseButtonFlags,
+    SDL_CaptureMouse: *const fn (enabled: bool) callconv(.c) bool,
 };
 
 pub const GpuSymbols = struct {
@@ -605,7 +615,15 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetWindowPixelDensity) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetMouseState) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetGlobalMouseState) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_CaptureMouse) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_SetHint) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetHint) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_ResetHint) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowHitTest) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowShape) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateSurface) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_DestroySurface) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_ClearSurface) != 0);
             } else |err| switch (err) {
                 error.MissingSymbol => return err,
                 error.LibraryNotFound => {},
