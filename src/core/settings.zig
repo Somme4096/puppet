@@ -82,7 +82,6 @@ pub const WindowSettings = struct {
     alpha_threshold: f32 = 0.15,
     opacity: f32 = 1.0,
     borderless: bool = true,
-    show_bubble: bool = true,
 };
 
 pub const PerformanceSettings = struct {
@@ -155,7 +154,6 @@ const SerializedWindow = struct {
     alpha_threshold: f32 = 0.15,
     opacity: f32 = 1.0,
     borderless: bool = true,
-    show_bubble: bool = true,
 };
 
 const SerializedPerformance = struct {
@@ -256,7 +254,6 @@ pub const AppSettings = struct {
                 .alpha_threshold = copy.window.alpha_threshold,
                 .opacity = copy.window.opacity,
                 .borderless = copy.window.borderless,
-                .show_bubble = copy.window.show_bubble,
             },
             .performance = .{
                 .active_fps = copy.performance.active_fps,
@@ -313,7 +310,6 @@ pub const AppSettings = struct {
         out.window.alpha_threshold = s.window.alpha_threshold;
         out.window.opacity = s.window.opacity;
         out.window.borderless = s.window.borderless;
-        out.window.show_bubble = s.window.show_bubble;
 
         out.performance.active_fps = s.performance.active_fps;
         out.performance.idle_fps = s.performance.idle_fps;

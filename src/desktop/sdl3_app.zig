@@ -1,11 +1,9 @@
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
-const gui = @import("../gui/mod.zig");
 const live2d = @import("../live2d/mod.zig");
 const abi = @import("sdl3_abi.zig");
 const frame_pacer = @import("frame_pacer.zig");
-const controls_island = @import("controls_island.zig");
 
 pub const AvatarPointerEvent = struct {
     kind: enum { down, move, up, cancel },
@@ -17,12 +15,6 @@ pub const AvatarPointerEvent = struct {
 pub const MeshSlice = struct {
     vertices: []const abi.SDL_Vertex = &.{},
     indices: []const c_int = &.{},
-};
-
-pub const BubbleOverlay = struct {
-    text: []const u8 = "",
-    visible: bool = false,
-    opacity: f32 = 0.92,
 };
 
 pub const GpuProbeInfo = struct {
@@ -38,7 +30,6 @@ pub const GpuProbeInfo = struct {
 };
 
 pub const RunnerConfig = struct {
-    open_settings: bool = false,
     enable_gpu_probe: bool = true,
     auto_size_window: bool = true,
     sdl_path: ?[]const u8 = null,
@@ -60,9 +51,6 @@ pub const HitTestState = struct {
     body_ry: f32 = 110.0,
     custom_mesh_only: bool = false,
     borderless: bool = true,
-    island_drag_rect: gui.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
-    island_main_rect: gui.Rect = .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 },
-    island_drawer_rect: ?gui.Rect = null,
     resize_border_px: f32 = 8.0,
 
     pub fn sampleAlpha(self: *const HitTestState, x: f32, y: f32) f32 {
@@ -104,14 +92,6 @@ pub const HitTestState = struct {
         const fx: f32 = @floatFromInt(x);
         const fy: f32 = @floatFromInt(y);
         if (!std.math.isFinite(fx) or !std.math.isFinite(fy)) return .normal;
-        if (self.island_drag_rect.w > 0.0 and self.island_drag_rect.h > 0.0 and self.island_drag_rect.contains(fx, fy)) {
-            return .draggable;
-        }
-        if ((self.island_main_rect.w > 0.0 and self.island_main_rect.h > 0.0 and self.island_main_rect.contains(fx, fy)) or
-            (self.island_drawer_rect != null and self.island_drawer_rect.?.w > 0.0 and self.island_drawer_rect.?.h > 0.0 and self.island_drawer_rect.?.contains(fx, fy)))
-        {
-            return .normal;
-        }
         if (self.borderless and !self.click_through and self.custom_mesh_only) {
             const b = @max(@as(f32, 2.0), self.resize_border_px);
             const left = fx >= 0.0 and fx < b;
@@ -572,42 +552,6 @@ pub fn projectLive2dDrawable(
     }
 }
 
-pub fn renderBitmapText(
-    lib: *const abi.Library,
-    renderer: *abi.SDL_Renderer,
-    x: f32,
-    y: f32,
-    scale: f32,
-    color: gui.Color,
-    text: []const u8,
-) void {
-    const sc = if (std.math.isFinite(scale) and scale > 0.0) scale else 1.0;
-    _ = lib.syms.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-    var cursor_x = x;
-    const adv = @as(f32, @floatFromInt(gui.font5x7.glyph_advance)) * sc;
-    for (text) |ch| {
-        const g = gui.font5x7.glyphFor(ch);
-        var col: u32 = 0;
-        while (col < gui.font5x7.glyph_width) : (col += 1) {
-            const col_bits = g[col];
-            var row: u32 = 0;
-            while (row < gui.font5x7.glyph_height) : (row += 1) {
-                const shift: u3 = @intCast(row);
-                if (((col_bits >> shift) & 1) != 0) {
-                    const px_rect: abi.SDL_FRect = .{
-                        .x = cursor_x + @as(f32, @floatFromInt(col)) * sc,
-                        .y = y + @as(f32, @floatFromInt(row)) * sc,
-                        .w = sc,
-                        .h = sc,
-                    };
-                    _ = lib.syms.SDL_RenderFillRect(renderer, &px_rect);
-                }
-            }
-        }
-        cursor_x += adv;
-    }
-}
-
 pub const DesktopApp = struct {
     gpa: std.mem.Allocator,
     lib: abi.Library,
@@ -619,7 +563,6 @@ pub const DesktopApp = struct {
     avatar_renderer: *abi.SDL_Renderer,
     avatar_window_id: abi.SDL_WindowID,
     running: bool = true,
-    open_settings_requested: bool = false,
     preview_emotion: ?core.avatar.Emotion = null,
     verts: std.ArrayList(abi.SDL_Vertex) = .empty,
     indices: std.ArrayList(c_int) = .empty,
@@ -643,8 +586,9 @@ pub const DesktopApp = struct {
     last_canvas_info: live2d.cubism_dyn.CanvasInfo = .{},
     last_applied_win_w: u32 = 0,
     last_applied_win_h: u32 = 0,
+    last_applied_pos_x: i32 = 0,
+    last_applied_pos_y: i32 = 0,
     cursor_gaze: core.avatar.GazeTarget = .{},
-    controls: controls_island.ControlsIslandState = .{},
     pointer_events: std.ArrayList(AvatarPointerEvent) = .empty,
     avatar_pointer_down: bool = false,
     settings_changed: bool = false,
@@ -740,17 +684,17 @@ pub const DesktopApp = struct {
             .avatar_window = win,
             .avatar_renderer = renderer,
             .avatar_window_id = lib.syms.SDL_GetWindowID(win),
-            .open_settings_requested = config.open_settings,
             .blend_mask_normal = if (mask_normal != abi.SDL_BLENDMODE_INVALID) mask_normal else abi.SDL_BLENDMODE_NONE,
             .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
             .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
             .is_wayland = is_wayland,
             .last_applied_win_w = settings.window.width,
             .last_applied_win_h = settings.window.height,
+            .last_applied_pos_x = settings.window.pos_x,
+            .last_applied_pos_y = settings.window.pos_y,
             .last_step_ms = now_ms,
             .config = config,
         };
-        app.syncHitStateIsland();
 
         _ = app.lib.syms.SDL_SetWindowHitTest(win, hitTestCallback, &app.hit_state);
         if (config.enable_gpu_probe) {
@@ -866,7 +810,6 @@ pub const DesktopApp = struct {
         emotion: core.avatar.Emotion,
         live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
-        bubble: BubbleOverlay,
     ) !bool {
         const start_ms = self.lib.syms.SDL_GetTicks();
         const sleep_ms = self.pacer.nextSleepMs(start_ms);
@@ -884,72 +827,16 @@ pub const DesktopApp = struct {
         if (!self.running) return false;
 
         const now_ms = self.lib.syms.SDL_GetTicks();
-        const dt_ms = now_ms -| self.last_step_ms;
         self.last_step_ms = now_ms;
-        const dt_s = core.avatar.clampRange(@as(f32, @floatFromInt(dt_ms)) / 1000.0, 0.0, 0.25);
 
         self.updateCursorGaze(now_ms);
-        const cursor_over_avatar = self.cursor_inside_window and
-            self.hit_state.bounds.contains(self.last_cursor_x, self.last_cursor_y);
-        const prev_vis = self.controls.visibility;
-        const prev_op = self.controls.avatar_opacity;
-        const prev_exp = self.controls.expanded;
-        self.controls.update(dt_s, now_ms, self.cursor_inside_window, cursor_over_avatar);
-        if (@abs(self.controls.visibility - prev_vis) > 0.002 or
-            @abs(self.controls.avatar_opacity - prev_op) > 0.002 or
-            self.controls.expanded != prev_exp)
-        {
-            self.pacer.markActivity(now_ms);
-        }
-        self.syncHitStateIsland();
 
         if (self.pacer.shouldRender(now_ms)) {
             const active_emotion = self.preview_emotion orelse emotion;
-            try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh, bubble);
+            try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh);
             self.pacer.recordFrame(now_ms);
         }
         return self.running;
-    }
-
-    fn syncHitStateIsland(self: *DesktopApp) void {
-        const w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
-        const h: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.height));
-        self.controls.setWindowSize(w, h);
-        self.hit_state.width = w;
-        self.hit_state.height = h;
-        self.hit_state.borderless = self.settings.window.borderless;
-        self.hit_state.island_main_rect = self.controls.mainPillRect();
-        self.hit_state.island_drawer_rect = self.controls.drawerRect();
-        self.hit_state.island_drag_rect = self.controls.buttonRect(.drag) orelse .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
-    }
-
-    fn executeControlsAction(self: *DesktopApp, action: controls_island.Action) void {
-        switch (action) {
-            .none => {},
-            .toggle_settings => self.open_settings_requested = true,
-            .toggle_pin => {
-                self.settings.window.always_on_top = !self.settings.window.always_on_top;
-                self.applySettingsSync();
-                self.settings_changed = true;
-            },
-            .toggle_fade_on_hover => {
-                self.controls.fade_on_hover = !self.controls.fade_on_hover;
-            },
-            .reset_view => {
-                self.settings.model.scale = 1.0;
-                self.settings.model.offset_x = 0.0;
-                self.settings.model.offset_y = 0.0;
-                self.settings_changed = true;
-            },
-            .toggle_borderless => {
-                self.settings.window.borderless = !self.settings.window.borderless;
-                self.applySettingsSync();
-                self.settings_changed = true;
-            },
-            .close_app => {
-                self.running = false;
-            },
-        }
     }
 
     fn updateCursorGaze(self: *DesktopApp, now_ms: u64) void {
@@ -1050,9 +937,7 @@ pub const DesktopApp = struct {
                     self.cursor_inside_window = false;
                     self.cursor_gaze = .{ .active = false };
                     self.avatar_pointer_down = false;
-                    self.controls.onMouseLeave(now_ms);
                     self.pointer_events.append(self.gpa, .{ .kind = .cancel }) catch {};
-                    self.syncHitStateIsland();
                 }
             },
             abi.SDL_EVENT_WINDOW_RESIZED, abi.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => {
@@ -1064,21 +949,10 @@ pub const DesktopApp = struct {
                         self.settings.window.height = @max(@as(u32, 160), @as(u32, @intCast(wh)));
                         self.last_applied_win_w = self.settings.window.width;
                         self.last_applied_win_h = self.settings.window.height;
-                        self.settings_changed = true;
-                        self.syncHitStateIsland();
+                        self.hit_state.width = @floatFromInt(self.settings.window.width);
+                        self.hit_state.height = @floatFromInt(self.settings.window.height);
                     }
                 }
-                self.pacer.markActivity(now_ms);
-            },
-            abi.SDL_EVENT_KEY_DOWN => {
-                self.pacer.markActivity(now_ms);
-                if (ev.key.key == abi.SDLK_S) {
-                    self.open_settings_requested = true;
-                } else if (ev.key.key == abi.SDLK_ESCAPE) {
-                    self.running = false;
-                }
-            },
-            abi.SDL_EVENT_TEXT_INPUT => {
                 self.pacer.markActivity(now_ms);
             },
             abi.SDL_EVENT_MOUSE_MOTION => {
@@ -1089,11 +963,7 @@ pub const DesktopApp = struct {
                     self.last_cursor_y = ev.motion.y;
                     self.has_cursor_sample = true;
                     self.last_cursor_move_ms = now_ms;
-                    self.controls.onMouseMove(ev.motion.x, ev.motion.y, now_ms);
-                    if (self.avatar_pointer_down and
-                        !self.controls.isPointInIsland(ev.motion.x, ev.motion.y) and
-                        self.controls.pressed == null)
-                    {
+                    if (self.avatar_pointer_down) {
                         self.pointer_events.append(self.gpa, .{
                             .kind = .move,
                             .x = ev.motion.x,
@@ -1111,9 +981,7 @@ pub const DesktopApp = struct {
                     self.last_cursor_y = ev.button.y;
                     self.has_cursor_sample = true;
                     self.last_cursor_move_ms = now_ms;
-                    const consumed = self.controls.onMouseDown(ev.button.x, ev.button.y, ev.button.button, now_ms);
-                    self.syncHitStateIsland();
-                    if (!consumed and ev.button.button == abi.SDL_BUTTON_LEFT) {
+                    if (ev.button.button == abi.SDL_BUTTON_LEFT) {
                         self.avatar_pointer_down = true;
                         self.pointer_events.append(self.gpa, .{
                             .kind = .down,
@@ -1132,33 +1000,15 @@ pub const DesktopApp = struct {
                     self.last_cursor_y = ev.button.y;
                     self.has_cursor_sample = true;
                     self.last_cursor_move_ms = now_ms;
-                    const was_pressed_island = self.controls.pressed != null;
-                    const inside_island = self.controls.isPointInIsland(ev.button.x, ev.button.y);
-                    const action = self.controls.onMouseUp(ev.button.x, ev.button.y, ev.button.button, now_ms);
-                    self.executeControlsAction(action);
-                    self.syncHitStateIsland();
                     if (ev.button.button == abi.SDL_BUTTON_LEFT) {
                         self.avatar_pointer_down = false;
-                        if (!was_pressed_island and !inside_island and action == .none) {
-                            self.pointer_events.append(self.gpa, .{
-                                .kind = .up,
-                                .x = ev.button.x,
-                                .y = ev.button.y,
-                                .at_ms = @floatFromInt(now_ms),
-                            }) catch {};
-                        } else {
-                            self.pointer_events.append(self.gpa, .{ .kind = .cancel }) catch {};
-                        }
+                        self.pointer_events.append(self.gpa, .{
+                            .kind = .up,
+                            .x = ev.button.x,
+                            .y = ev.button.y,
+                            .at_ms = @floatFromInt(now_ms),
+                        }) catch {};
                     }
-                }
-            },
-            abi.SDL_EVENT_MOUSE_WHEEL => {
-                if (ev.wheel.windowID == self.avatar_window_id) {
-                    self.pacer.markActivity(now_ms);
-                    const wy = if (ev.wheel.direction == 1) -ev.wheel.y else ev.wheel.y;
-                    const factor = 1.0 + core.avatar.clampRange(wy, -5.0, 5.0) * 0.1;
-                    self.settings.model.scale = core.avatar.clampRange(self.settings.model.scale * factor, 0.25, 4.0);
-                    self.settings_changed = true;
                 }
             },
             else => {},
@@ -1171,7 +1021,6 @@ pub const DesktopApp = struct {
         emotion: core.avatar.Emotion,
         live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
-        bubble: BubbleOverlay,
     ) !void {
         _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
         _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
@@ -1200,6 +1049,7 @@ pub const DesktopApp = struct {
                         .alpha_threshold = self.settings.window.alpha_threshold,
                         .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, w, h),
                         .custom_mesh_only = true,
+                        .borderless = self.settings.window.borderless,
                     };
                     const idx_ptr: ?[*]const c_int = if (m.indices.len > 0) m.indices.ptr else null;
                     _ = self.lib.syms.SDL_RenderGeometry(
@@ -1222,6 +1072,7 @@ pub const DesktopApp = struct {
                     &self.indices,
                     &self.bounds_pts,
                 );
+                self.hit_state.borderless = self.settings.window.borderless;
                 if (self.verts.items.len > 0) {
                     _ = self.lib.syms.SDL_RenderGeometry(
                         self.avatar_renderer,
@@ -1233,15 +1084,8 @@ pub const DesktopApp = struct {
                     );
                 }
             }
-            self.syncHitStateIsland();
         }
 
-        if (self.settings.window.show_bubble and bubble.visible and bubble.text.len > 0) {
-            self.renderPresenceBubble(bubble);
-        }
-        if (self.controls.visibility > 0.02) {
-            self.renderControlsIsland();
-        }
         _ = self.lib.syms.SDL_RenderPresent(self.avatar_renderer);
     }
 
@@ -1327,7 +1171,7 @@ pub const DesktopApp = struct {
                     render_w,
                     render_h,
                     self.settings.model,
-                    self.controls.avatar_opacity,
+                    1.0,
                     &self.verts,
                     &self.indices,
                     &self.bounds_pts,
@@ -1359,7 +1203,7 @@ pub const DesktopApp = struct {
                     render_w,
                     render_h,
                     self.settings.model,
-                    self.controls.avatar_opacity,
+                    1.0,
                     &self.verts,
                     &self.indices,
                     &self.bounds_pts,
@@ -1392,175 +1236,6 @@ pub const DesktopApp = struct {
             .custom_mesh_only = true,
             .borderless = self.settings.window.borderless,
         };
-        self.syncHitStateIsland();
-    }
-
-    fn renderOutputScale(self: *DesktopApp) struct { rw: f32, rh: f32, sx: f32, sy: f32 } {
-        const win_w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
-        const win_h: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.height));
-        var out_w_i: c_int = @intCast(self.settings.window.width);
-        var out_h_i: c_int = @intCast(self.settings.window.height);
-        if (!self.lib.syms.SDL_GetRenderOutputSize(self.avatar_renderer, &out_w_i, &out_h_i) or out_w_i <= 0 or out_h_i <= 0) {
-            out_w_i = @intCast(@max(@as(u32, 160), self.settings.window.width));
-            out_h_i = @intCast(@max(@as(u32, 160), self.settings.window.height));
-        }
-        const rw: f32 = @floatFromInt(out_w_i);
-        const rh: f32 = @floatFromInt(out_h_i);
-        return .{
-            .rw = rw,
-            .rh = rh,
-            .sx = rw / win_w,
-            .sy = rh / win_h,
-        };
-    }
-
-    fn renderPresenceBubble(self: *DesktopApp, bubble: BubbleOverlay) void {
-        const sc = self.renderOutputScale();
-        const win_w: f32 = @floatFromInt(self.settings.window.width);
-        const max_w = @max(80.0, win_w - 20.0);
-        const text_w = gui.font5x7.measureTextWidth(bubble.text, 1.0);
-        const box_w = @min(max_w, text_w + 16.0);
-        const box_h: f32 = 22.0;
-        const box_x = @max(10.0, (win_w - box_w) * 0.5);
-        const box_y: f32 = 10.0;
-        const alpha_u8: u8 = @intFromFloat(@round(core.avatar.clamp01(bubble.opacity) * 220.0));
-        const text_alpha: u8 = @intFromFloat(@round(core.avatar.clamp01(bubble.opacity) * 255.0));
-
-        _ = self.lib.syms.SDL_SetRenderDrawBlendMode(self.avatar_renderer, abi.SDL_BLENDMODE_BLEND);
-        const bg: abi.SDL_FRect = .{
-            .x = box_x * sc.sx,
-            .y = box_y * sc.sy,
-            .w = box_w * sc.sx,
-            .h = box_h * sc.sy,
-        };
-        _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 24, 28, 36, alpha_u8);
-        _ = self.lib.syms.SDL_RenderFillRect(self.avatar_renderer, &bg);
-        _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 110, 180, 236, alpha_u8);
-        _ = self.lib.syms.SDL_RenderRect(self.avatar_renderer, &bg);
-        renderBitmapText(
-            &self.lib,
-            self.avatar_renderer,
-            (box_x + 8.0) * sc.sx,
-            (box_y + 7.0) * sc.sy,
-            @min(sc.sx, sc.sy),
-            .{ .r = 240, .g = 244, .b = 250, .a = text_alpha },
-            bubble.text,
-        );
-    }
-
-    fn renderControlsIsland(self: *DesktopApp) void {
-        const alpha_f = core.avatar.clamp01(self.controls.visibility);
-        if (alpha_f <= 0.02) return;
-
-        const sc = self.renderOutputScale();
-        _ = self.lib.syms.SDL_SetRenderDrawBlendMode(self.avatar_renderer, abi.SDL_BLENDMODE_BLEND);
-
-        const bg_a: u8 = @intFromFloat(@round(alpha_f * 208.0));
-        const border_a: u8 = @intFromFloat(@round(alpha_f * 190.0));
-        const main_r = scaleFRect(self.controls.mainPillRect(), sc.sx, sc.sy);
-        drawIslandPanel(&self.lib, self.avatar_renderer, main_r, bg_a, border_a);
-
-        if (self.controls.drawerRect()) |dr_log| {
-            const dr = scaleFRect(dr_log, sc.sx, sc.sy);
-            drawIslandPanel(&self.lib, self.avatar_renderer, dr, bg_a, border_a);
-        }
-
-        const all_btns = [_]controls_island.ButtonId{
-            .expand,
-            .drag,
-            .settings,
-            .pin,
-            .fade_on_hover,
-            .reset_view,
-            .borderless,
-            .close,
-        };
-        for (all_btns) |id| {
-            const br_log = self.controls.buttonRect(id) orelse continue;
-            const br = scaleFRect(br_log, sc.sx, sc.sy);
-            const hovered = self.controls.hovered != null and self.controls.hovered.? == id;
-            const pressed = self.controls.pressed != null and self.controls.pressed.? == id;
-            const is_active = switch (id) {
-                .expand => self.controls.expanded,
-                .pin => self.settings.window.always_on_top,
-                .fade_on_hover => self.controls.fade_on_hover,
-                .borderless => !self.settings.window.borderless,
-                else => false,
-            };
-
-            const btn_col: gui.Color = if (id == .close and (hovered or pressed))
-                .{ .r = 184, .g = 58, .b = 64, .a = @intFromFloat(@round(alpha_f * 230.0)) }
-            else if (pressed)
-                .{ .r = 86, .g = 156, .b = 214, .a = @intFromFloat(@round(alpha_f * 225.0)) }
-            else if (hovered)
-                .{ .r = 64, .g = 78, .b = 100, .a = @intFromFloat(@round(alpha_f * 220.0)) }
-            else if (is_active)
-                .{ .r = 54, .g = 102, .b = 146, .a = @intFromFloat(@round(alpha_f * 205.0)) }
-            else
-                .{ .r = 38, .g = 44, .b = 56, .a = @intFromFloat(@round(alpha_f * 190.0)) };
-
-            _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, btn_col.r, btn_col.g, btn_col.b, btn_col.a);
-            _ = self.lib.syms.SDL_RenderFillRect(self.avatar_renderer, &br);
-
-            if (hovered or is_active) {
-                const rim_a: u8 = @intFromFloat(@round(alpha_f * 215.0));
-                _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 114, 180, 236, rim_a);
-                _ = self.lib.syms.SDL_RenderRect(self.avatar_renderer, &br);
-            }
-
-            const fg: gui.Color = .{
-                .r = if (is_active and !hovered) 170 else 236,
-                .g = if (is_active and !hovered) 220 else 240,
-                .b = 248,
-                .a = @intFromFloat(@round(alpha_f * 255.0)),
-            };
-            drawControlButtonIcon(
-                &self.lib,
-                self.avatar_renderer,
-                id,
-                br,
-                fg,
-                self.controls.expanded,
-                is_active,
-            );
-        }
-
-        if (self.controls.hovered) |hid| {
-            const tip = controls_island.ControlsIslandState.tooltipFor(
-                hid,
-                self.controls.expanded,
-                self.settings.window.always_on_top,
-                self.controls.fade_on_hover,
-                self.settings.window.borderless,
-            );
-            const anchor_log = if (hid == .expand or hid == .drag)
-                self.controls.mainPillRect()
-            else
-                (self.controls.drawerRect() orelse self.controls.mainPillRect());
-            const tip_text_w = gui.font5x7.measureTextWidth(tip, 1.0);
-            const tip_w = tip_text_w + 12.0;
-            const tip_h: f32 = 18.0;
-            const win_w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
-            const raw_x = anchor_log.x + (anchor_log.w - tip_w) * 0.5;
-            const tip_x = @max(@as(f32, 8.0), @min(win_w - tip_w - 8.0, raw_x));
-            const tip_y = @max(@as(f32, 8.0), anchor_log.y - tip_h - 6.0);
-            const tip_r: abi.SDL_FRect = .{
-                .x = tip_x * sc.sx,
-                .y = tip_y * sc.sy,
-                .w = tip_w * sc.sx,
-                .h = tip_h * sc.sy,
-            };
-            drawIslandPanel(&self.lib, self.avatar_renderer, tip_r, bg_a, border_a);
-            renderBitmapText(
-                &self.lib,
-                self.avatar_renderer,
-                (tip_x + 6.0) * sc.sx,
-                (tip_y + 5.5) * sc.sy,
-                @min(sc.sx, sc.sy),
-                .{ .r = 240, .g = 244, .b = 250, .a = @intFromFloat(@round(alpha_f * 255.0)) },
-                tip,
-            );
-        }
     }
 
     pub fn applySettingsSync(self: *DesktopApp) void {
@@ -1569,6 +1244,17 @@ pub const DesktopApp = struct {
         _ = self.lib.syms.SDL_SetWindowAlwaysOnTop(self.avatar_window, self.settings.window.always_on_top);
         _ = self.lib.syms.SDL_SetWindowBordered(self.avatar_window, !self.settings.window.borderless);
         _ = self.lib.syms.SDL_SetWindowOpacity(self.avatar_window, self.settings.window.opacity);
+        if (self.settings.window.pos_x != self.last_applied_pos_x or
+            self.settings.window.pos_y != self.last_applied_pos_y)
+        {
+            _ = self.lib.syms.SDL_SetWindowPosition(
+                self.avatar_window,
+                self.settings.window.pos_x,
+                self.settings.window.pos_y,
+            );
+            self.last_applied_pos_x = self.settings.window.pos_x;
+            self.last_applied_pos_y = self.settings.window.pos_y;
+        }
         if (self.settings.window.width != self.last_applied_win_w or
             self.settings.window.height != self.last_applied_win_h)
         {
@@ -1582,131 +1268,6 @@ pub const DesktopApp = struct {
         }
     }
 };
-
-fn scaleFRect(r: gui.Rect, sx: f32, sy: f32) abi.SDL_FRect {
-    return .{
-        .x = r.x * sx,
-        .y = r.y * sy,
-        .w = r.w * sx,
-        .h = r.h * sy,
-    };
-}
-
-fn drawIslandPanel(
-    lib: *const abi.Library,
-    renderer: *abi.SDL_Renderer,
-    rect: abi.SDL_FRect,
-    bg_a: u8,
-    border_a: u8,
-) void {
-    _ = lib.syms.SDL_SetRenderDrawColor(renderer, 22, 26, 34, bg_a);
-    _ = lib.syms.SDL_RenderFillRect(renderer, &rect);
-    _ = lib.syms.SDL_SetRenderDrawColor(renderer, 92, 108, 134, border_a);
-    _ = lib.syms.SDL_RenderRect(renderer, &rect);
-}
-
-fn drawThickLine(
-    lib: *const abi.Library,
-    renderer: *abi.SDL_Renderer,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-) void {
-    _ = lib.syms.SDL_RenderLine(renderer, x1, y1, x2, y2);
-    _ = lib.syms.SDL_RenderLine(renderer, x1 + 1.0, y1, x2 + 1.0, y2);
-    _ = lib.syms.SDL_RenderLine(renderer, x1, y1 + 1.0, x2, y2 + 1.0);
-}
-
-fn drawControlButtonIcon(
-    lib: *const abi.Library,
-    renderer: *abi.SDL_Renderer,
-    id: controls_island.ButtonId,
-    rect: abi.SDL_FRect,
-    color: gui.Color,
-    expanded: bool,
-    is_active: bool,
-) void {
-    _ = lib.syms.SDL_SetRenderDrawColor(renderer, color.r, color.g, color.b, color.a);
-    const cx = rect.x + rect.w * 0.5;
-    const cy = rect.y + rect.h * 0.5;
-    const r = @max(@as(f32, 4.0), @min(rect.w, rect.h) * 0.28);
-
-    switch (id) {
-        .expand => {
-            const dir: f32 = if (expanded) 1.0 else -1.0;
-            drawThickLine(lib, renderer, cx - dir * r * 0.4, cy - r * 0.75, cx + dir * r * 0.5, cy);
-            drawThickLine(lib, renderer, cx + dir * r * 0.5, cy, cx - dir * r * 0.4, cy + r * 0.75);
-        },
-        .drag => {
-            drawThickLine(lib, renderer, cx - r, cy, cx + r, cy);
-            drawThickLine(lib, renderer, cx, cy - r, cx, cy + r);
-            _ = lib.syms.SDL_RenderLine(renderer, cx - r, cy, cx - r * 0.55, cy - r * 0.35);
-            _ = lib.syms.SDL_RenderLine(renderer, cx - r, cy, cx - r * 0.55, cy + r * 0.35);
-            _ = lib.syms.SDL_RenderLine(renderer, cx + r, cy, cx + r * 0.55, cy - r * 0.35);
-            _ = lib.syms.SDL_RenderLine(renderer, cx + r, cy, cx + r * 0.55, cy + r * 0.35);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy - r, cx - r * 0.35, cy - r * 0.55);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy - r, cx + r * 0.35, cy - r * 0.55);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy + r, cx - r * 0.35, cy + r * 0.55);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy + r, cx + r * 0.35, cy + r * 0.55);
-        },
-        .settings => {
-            const outer: abi.SDL_FRect = .{ .x = cx - r * 0.72, .y = cy - r * 0.72, .w = r * 1.44, .h = r * 1.44 };
-            const inner: abi.SDL_FRect = .{ .x = cx - r * 0.30, .y = cy - r * 0.30, .w = r * 0.60, .h = r * 0.60 };
-            _ = lib.syms.SDL_RenderRect(renderer, &outer);
-            _ = lib.syms.SDL_RenderRect(renderer, &inner);
-            drawThickLine(lib, renderer, cx, cy - r * 1.05, cx, cy - r * 0.65);
-            drawThickLine(lib, renderer, cx, cy + r * 0.65, cx, cy + r * 1.05);
-            drawThickLine(lib, renderer, cx - r * 1.05, cy, cx - r * 0.65, cy);
-            drawThickLine(lib, renderer, cx + r * 0.65, cy, cx + r * 1.05, cy);
-        },
-        .pin => {
-            const head: abi.SDL_FRect = .{ .x = cx - r * 0.55, .y = cy - r * 0.85, .w = r * 1.10, .h = r * 0.45 };
-            const stem: abi.SDL_FRect = .{ .x = cx - r * 0.35, .y = cy - r * 0.40, .w = r * 0.70, .h = r * 0.45 };
-            if (is_active) {
-                _ = lib.syms.SDL_RenderFillRect(renderer, &head);
-                _ = lib.syms.SDL_RenderFillRect(renderer, &stem);
-            } else {
-                _ = lib.syms.SDL_RenderRect(renderer, &head);
-                _ = lib.syms.SDL_RenderRect(renderer, &stem);
-            }
-            drawThickLine(lib, renderer, cx - r * 0.65, cy + r * 0.05, cx + r * 0.65, cy + r * 0.05);
-            drawThickLine(lib, renderer, cx, cy + r * 0.05, cx, cy + r * 0.95);
-        },
-        .fade_on_hover => {
-            drawThickLine(lib, renderer, cx - r, cy, cx, cy - r * 0.65);
-            drawThickLine(lib, renderer, cx, cy - r * 0.65, cx + r, cy);
-            drawThickLine(lib, renderer, cx + r, cy, cx, cy + r * 0.65);
-            drawThickLine(lib, renderer, cx, cy + r * 0.65, cx - r, cy);
-            const pupil: abi.SDL_FRect = .{ .x = cx - r * 0.28, .y = cy - r * 0.28, .w = r * 0.56, .h = r * 0.56 };
-            if (is_active) {
-                _ = lib.syms.SDL_RenderFillRect(renderer, &pupil);
-            } else {
-                _ = lib.syms.SDL_RenderRect(renderer, &pupil);
-            }
-        },
-        .reset_view => {
-            const box: abi.SDL_FRect = .{ .x = cx - r * 0.75, .y = cy - r * 0.75, .w = r * 1.50, .h = r * 1.50 };
-            const dot: abi.SDL_FRect = .{ .x = cx - r * 0.22, .y = cy - r * 0.22, .w = r * 0.44, .h = r * 0.44 };
-            _ = lib.syms.SDL_RenderRect(renderer, &box);
-            _ = lib.syms.SDL_RenderFillRect(renderer, &dot);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy - r * 1.05, cx, cy - r * 0.45);
-            _ = lib.syms.SDL_RenderLine(renderer, cx, cy + r * 0.45, cx, cy + r * 1.05);
-            _ = lib.syms.SDL_RenderLine(renderer, cx - r * 1.05, cy, cx - r * 0.45, cy);
-            _ = lib.syms.SDL_RenderLine(renderer, cx + r * 0.45, cy, cx + r * 1.05, cy);
-        },
-        .borderless => {
-            const win_r: abi.SDL_FRect = .{ .x = cx - r * 0.85, .y = cy - r * 0.72, .w = r * 1.70, .h = r * 1.44 };
-            const bar_r: abi.SDL_FRect = .{ .x = cx - r * 0.85, .y = cy - r * 0.72, .w = r * 1.70, .h = r * 0.42 };
-            _ = lib.syms.SDL_RenderRect(renderer, &win_r);
-            _ = lib.syms.SDL_RenderFillRect(renderer, &bar_r);
-        },
-        .close => {
-            drawThickLine(lib, renderer, cx - r * 0.75, cy - r * 0.75, cx + r * 0.75, cy + r * 0.75);
-            drawThickLine(lib, renderer, cx - r * 0.75, cy + r * 0.75, cx + r * 0.75, cy - r * 0.75);
-        },
-    }
-}
 
 test "fallback puppet geometry and hit test produce finite bounds and valid triangles" {
     try prop.check({}, struct {
@@ -1878,18 +1439,11 @@ test "resolveCursorGazeState and computeCursorGazeFromStage handle Wayland bound
     }.property, .{});
 }
 
-test "HitTestState prioritizes Controls Island drag, interactive buttons, frameless resize edges, and tap passthrough" {
+test "HitTestState classifies frameless resize edges and interior normal regions" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
-            var state: controls_island.ControlsIslandState = .{};
             const ww: f32 = @floatFromInt(smith.valueRangeAtMost(u16, 400, 1200));
             const wh: f32 = @floatFromInt(smith.valueRangeAtMost(u16, 500, 1200));
-            state.setWindowSize(ww, wh);
-            state.expanded = true;
-
-            const drag_r = state.buttonRect(.drag).?;
-            const expand_r = state.buttonRect(.expand).?;
-            const settings_r = state.buttonRect(.settings).?;
 
             const hit: HitTestState = .{
                 .width = ww,
@@ -1898,25 +1452,15 @@ test "HitTestState prioritizes Controls Island drag, interactive buttons, framel
                 .borderless = true,
                 .bounds = .{ .min_x = 60.0, .min_y = 60.0, .max_x = ww - 60.0, .max_y = wh - 60.0, .valid = true },
                 .custom_mesh_only = true,
-                .island_main_rect = state.mainPillRect(),
-                .island_drawer_rect = state.drawerRect(),
-                .island_drag_rect = drag_r,
             };
 
-            try std.testing.expectEqual(
-                abi.SDL_HitTestResult.draggable,
-                hit.classifyHitTest(@intFromFloat(drag_r.x + drag_r.w * 0.5), @intFromFloat(drag_r.y + drag_r.h * 0.5)),
-            );
-            try std.testing.expectEqual(
-                abi.SDL_HitTestResult.normal,
-                hit.classifyHitTest(@intFromFloat(expand_r.x + expand_r.w * 0.5), @intFromFloat(expand_r.y + expand_r.h * 0.5)),
-            );
-            try std.testing.expectEqual(
-                abi.SDL_HitTestResult.normal,
-                hit.classifyHitTest(@intFromFloat(settings_r.x + settings_r.w * 0.5), @intFromFloat(settings_r.y + settings_r.h * 0.5)),
-            );
             try std.testing.expectEqual(abi.SDL_HitTestResult.resize_topleft, hit.classifyHitTest(2, 2));
+            try std.testing.expectEqual(abi.SDL_HitTestResult.resize_topright, hit.classifyHitTest(@intFromFloat(ww - 2.0), 2));
+            try std.testing.expectEqual(abi.SDL_HitTestResult.resize_bottomleft, hit.classifyHitTest(2, @intFromFloat(wh - 2.0)));
+            try std.testing.expectEqual(abi.SDL_HitTestResult.resize_bottomright, hit.classifyHitTest(@intFromFloat(ww - 2.0), @intFromFloat(wh - 2.0)));
             try std.testing.expectEqual(abi.SDL_HitTestResult.resize_left, hit.classifyHitTest(2, @intFromFloat(wh * 0.5)));
+            try std.testing.expectEqual(abi.SDL_HitTestResult.resize_right, hit.classifyHitTest(@intFromFloat(ww - 2.0), @intFromFloat(wh * 0.5)));
+            try std.testing.expectEqual(abi.SDL_HitTestResult.resize_top, hit.classifyHitTest(@intFromFloat(ww * 0.5), 2));
             try std.testing.expectEqual(abi.SDL_HitTestResult.resize_bottom, hit.classifyHitTest(@intFromFloat(ww * 0.5), @intFromFloat(wh - 2.0)));
             try std.testing.expectEqual(abi.SDL_HitTestResult.normal, hit.classifyHitTest(@intFromFloat(ww * 0.5), @intFromFloat(wh * 0.5)));
         }

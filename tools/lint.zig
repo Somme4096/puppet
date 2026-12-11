@@ -116,12 +116,6 @@ pub fn isIgnoredPath(path: []const u8) bool {
     if (std.mem.eql(u8, path, "assets/live2d") or std.mem.startsWith(u8, path, "assets/live2d/")) {
         return true;
     }
-    if (std.mem.eql(u8, path, "web/dist") or std.mem.startsWith(u8, path, "web/dist/")) {
-        return true;
-    }
-    if (std.mem.eql(u8, path, "web/node_modules") or std.mem.startsWith(u8, path, "web/node_modules/")) {
-        return true;
-    }
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |seg| {
         if (std.mem.eql(u8, seg, ".git")) return true;

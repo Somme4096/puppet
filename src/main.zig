@@ -14,7 +14,6 @@ pub const Mode = enum {
 
 pub const CliOptions = struct {
     mode: Mode = .desktop,
-    open_settings: bool = false,
     config_port: u16 = 4173,
     config_port_explicit: bool = false,
     model_path: ?[]const u8 = null,
@@ -41,8 +40,6 @@ pub const CliOptions = struct {
                 opts.mode = .check_sdl3;
             } else if (std.mem.eql(u8, arg, "--headless-acp")) {
                 opts.mode = .headless_acp;
-            } else if (std.mem.eql(u8, arg, "--settings")) {
-                opts.open_settings = true;
             } else if (std.mem.eql(u8, arg, "--config-port")) {
                 i += 1;
                 if (i >= args.len) return error.MissingFlagValue;
@@ -126,7 +123,6 @@ fn printUsage(io: std.Io) !void {
         \\       puppet proxy -- <agent-cmd> [args...]
         \\
         \\Options:
-        \\  --settings          Open the web configuration UI in your browser at startup
         \\  --config-port <n>   Port for the local web configuration server (default 4173)
         \\  --model <path>      Load a .model3.json (Live2D) or .vrm/.glb (VRM) model
         \\  --cubism-lib <path> Path to optional Live2DCubismCore shared library
@@ -139,23 +135,6 @@ fn printUsage(io: std.Io) !void {
         \\  -h, --help          Show this help message
         \\
     , .{});
-}
-
-fn openBrowserUrl(io: std.Io, port: u16) void {
-    var url_buf: [64]u8 = undefined;
-    const url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/", .{port}) catch return;
-    const argv: []const []const u8 = switch (builtin.os.tag) {
-        .macos => &.{ "open", url },
-        .windows => &.{ "cmd", "/c", "start", "", url },
-        else => &.{ "xdg-open", url },
-    };
-    var child = std.process.spawn(io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch return;
-    child.id = null;
 }
 
 fn loadSettings(
@@ -294,7 +273,6 @@ fn runHeadlessAcp(
             mouth_open: f32,
             pacer_mode: []const u8,
             target_fps: u16,
-            bubble: []const u8,
         };
         const row = try std.json.Stringify.valueAlloc(gpa, Telemetry{
             .emotion = snap.emotion.toName(),
@@ -302,7 +280,6 @@ fn runHeadlessAcp(
             .mouth_open = snap.pose.mouth_open,
             .pacer_mode = @tagName(snap.pacer_mode),
             .target_fps = snap.target_fps,
-            .bubble = snap.bubble_text,
         }, .{ .whitespace = .minified });
         defer gpa.free(row);
 
@@ -427,7 +404,6 @@ fn runDesktop(
         (loaded.settings.window.width == 450 and loaded.settings.window.height == 600) or
         (loaded.settings.window.width * 3 < loaded.settings.window.height);
     var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, rt.settings, .{
-        .open_settings = opts.open_settings,
         .auto_size_window = !loaded.loaded_from_file or is_default_size,
         .sdl_path = opts.sdl_path,
     });
@@ -490,11 +466,6 @@ fn runDesktop(
     var smoothed_fps: f32 = 0.0;
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
     while (app.running) {
-        if (app.open_settings_requested) {
-            app.open_settings_requested = false;
-            openBrowserUrl(io, config_server.port);
-        }
-
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
         prev_ticks = now_ticks;
@@ -575,13 +546,7 @@ fn runDesktop(
             .load_outcome = @tagName(load_outcome),
         });
 
-        const bubble_overlay: puppet.desktop.sdl3_app.BubbleOverlay = .{
-            .text = snap.bubble_text,
-            .visible = snap.bubble_visible,
-            .opacity = snap.bubble_opacity,
-        };
-
-        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), null, bubble_overlay);
+        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), null);
         if (!keep_running) break;
     }
 }
@@ -605,10 +570,9 @@ test "CliOptions.parse handles desktop flags, config port, proxy passthrough, an
                     try std.testing.expectEqualStrings("/tmp/libSDL3.so.0", opts.sdl_path.?);
                 },
                 2 => {
-                    const args = [_][]const u8{ "puppet", "--settings", "--config-port", "4999", "--model", "hiyori.model3.json", "--headless-acp" };
+                    const args = [_][]const u8{ "puppet", "--config-port", "4999", "--model", "hiyori.model3.json", "--headless-acp" };
                     const opts = try CliOptions.parse(&args);
                     try std.testing.expectEqual(Mode.headless_acp, opts.mode);
-                    try std.testing.expect(opts.open_settings);
                     try std.testing.expectEqual(@as(u16, 4999), opts.config_port);
                     try std.testing.expect(opts.config_port_explicit);
                     try std.testing.expectEqualStrings("hiyori.model3.json", opts.model_path.?);

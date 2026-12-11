@@ -9,7 +9,6 @@ pub const live2d = @import("live2d/mod.zig");
 pub const vrm = @import("vrm/mod.zig");
 pub const stream = @import("stream/mod.zig");
 pub const acp = @import("acp/mod.zig");
-pub const gui = @import("gui/mod.zig");
 pub const desktop = @import("desktop/mod.zig");
 pub const web = @import("web/mod.zig");
 
@@ -118,7 +117,6 @@ comptime {
     _ = vrm;
     _ = stream;
     _ = acp;
-    _ = gui;
     _ = desktop;
     _ = web;
 }
@@ -127,9 +125,6 @@ pub const RuntimeSnapshot = struct {
     emotion: core.avatar.Emotion,
     activity: core.avatar.ActivityState,
     pose: core.avatar.AvatarPoseOutput,
-    bubble_text: []const u8,
-    bubble_visible: bool,
-    bubble_opacity: f32,
     pacer_mode: desktop.frame_pacer.Mode,
     target_fps: u16,
     next_sleep_ms: u32,
@@ -143,7 +138,6 @@ pub const PuppetRuntime = struct {
     magic: motion.live2d_driver.MagicLive2dDriver,
     live2d_avatar: live2d.Live2dAvatar,
     vrm_avatar: vrm.backend.VrmAvatar,
-    bubble: stream.presence_bubble.PresenceBubbleState = .{},
     pacer: desktop.frame_pacer.FramePacer,
     last_step_ms: u64 = 0,
 
@@ -364,10 +358,6 @@ pub const PuppetRuntime = struct {
         if (out.speech_delta.len > 0) {
             self.cadence.pushText(out.speech_delta);
         }
-        self.bubble.thinking = out.bubble_thinking;
-        if (out.bubble_snippet) |snippet| {
-            self.bubble.setSnippet(snippet);
-        }
         self.pacer.setExternalActive(out.wake_active, now_ms);
         if (out.wake_active) {
             self.pacer.markActivity(now_ms);
@@ -382,9 +372,7 @@ pub const PuppetRuntime = struct {
         gaze: core.avatar.GazeTarget,
     ) !RuntimeSnapshot {
         const dt = if (std.math.isFinite(dt_raw) and dt_raw > 0.0) @min(dt_raw, 0.25) else (1.0 / 60.0);
-        const elapsed_ms: u64 = if (now_ms >= self.last_step_ms) now_ms - self.last_step_ms else 0;
         self.last_step_ms = now_ms;
-        self.bubble.advanceClock(elapsed_ms);
 
         const vowels = if (self.settings.motion.lipsync_enabled)
             self.cadence.update(dt)
@@ -422,18 +410,10 @@ pub const PuppetRuntime = struct {
         const fps = self.pacer.targetFps(now_ms);
         const sleep_ms = self.pacer.nextSleepMs(now_ms);
 
-        const bubble_text = self.bubble.snippetSlice();
-        const bubble_opacity = self.bubble.opacity();
-        const bubble_visible = self.settings.window.show_bubble and
-            ((bubble_text.len > 0 and bubble_opacity > 0.0) or self.bubble.thinking);
-
         return .{
             .emotion = mapper_snap.emotion,
             .activity = mapper_snap.activity,
             .pose = pose,
-            .bubble_text = if (bubble_text.len > 0) bubble_text else if (self.bubble.thinking) "..." else "",
-            .bubble_visible = bubble_visible,
-            .bubble_opacity = bubble_opacity,
             .pacer_mode = mode,
             .target_fps = fps,
             .next_sleep_ms = sleep_ms,

@@ -61,7 +61,6 @@ const PatchWindow = struct {
     alpha_threshold: ?f32 = null,
     opacity: ?f32 = null,
     borderless: ?bool = null,
-    show_bubble: ?bool = null,
 };
 
 const PatchPerformance = struct {
@@ -390,7 +389,6 @@ fn applyPatch(dst: *core.settings.AppSettings, patch: PatchAppSettings) !void {
             dst.window.opacity = v;
         }
         if (w.borderless) |v| dst.window.borderless = v;
-        if (w.show_bubble) |v| dst.window.show_bubble = v;
     }
 
     if (patch.performance) |p| {
@@ -452,9 +450,8 @@ const missing_dist_html =
     \\</head>
     \\<body>
     \\<main>
-    \\<h1>Puppet Web Configuration UI Not Built</h1>
-    \\<p>The native HTTP config server is running, but <code>web/dist/index.html</code> was not found.</p>
-    \\<p>Build the frontend with <code>pnpm --dir web build</code> and reload this page.</p>
+    \\<h1>Puppet Web Server Active</h1>
+    \\<p>The native HTTP configuration server is running, and the WebUI frontend is currently detached for redesign.</p>
     \\<p>API endpoints available: <code>/api/health</code>, <code>/api/settings</code>, <code>/api/settings/reset</code>, <code>/api/preview/emotion</code>, <code>/api/status</code>.</p>
     \\</main>
     \\</body>
@@ -1183,7 +1180,7 @@ test "ConfigServer serves fallback HTML when web/dist is missing" {
             defer root_page.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
-            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "pnpm --dir web build") != null);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "/api/settings") != null);
         }
     }.property, .{ .trials = 4 });
 }

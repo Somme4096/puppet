@@ -4,15 +4,11 @@ const core = @import("../core/mod.zig");
 
 pub const frame_pacer = @import("frame_pacer.zig");
 pub const sdl3_abi = @import("sdl3_abi.zig");
-pub const controls_island = @import("controls_island.zig");
 pub const sdl3_app = @import("sdl3_app.zig");
 
 test "desktop tight viewport and pass-through hit testing uphold invariants" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
-            comptime {
-                std.testing.refAllDecls(controls_island);
-            }
             var pts: [6][2]f32 = undefined;
             for (&pts) |*p| {
                 p[0] = @floatFromInt(smith.valueRangeAtMost(i16, -80, 440));
