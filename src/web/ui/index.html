@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>puppet</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="canvas">
+    <section class="row">
+      <div class="prose">
+        <h2>Runtime Presence</h2>
+        <p>
+          Live telemetry from the desktop avatar process, reporting current frame cadence,
+          loaded character asset, and active expression state. Trigger an expression below to
+          preview pose transitions on the desktop surface, reload <code>config.toml</code> from
+          disk, restore factory defaults, or terminate the process cleanly.
+        </p>
+        <p class="meta-note" id="sync-note">Synchronized with config.toml</p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <div class="presence-stage">
+            <svg class="face-specimen" viewBox="0 0 120 120" aria-label="Expression specimen">
+              <rect x="10" y="10" width="100" height="100" rx="22" fill="none" stroke="currentColor" stroke-opacity="0.22" />
+              <line x1="60" y1="10" x2="60" y2="110" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="2 3" />
+              <line x1="10" y1="60" x2="110" y2="60" stroke="currentColor" stroke-opacity="0.08" stroke-dasharray="2 3" />
+              <path id="spec-brow-l" d="M34 42 Q43 39 50 42" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <path id="spec-brow-r" d="M70 42 Q77 39 86 42" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <ellipse id="spec-eye-l" cx="42" cy="53" rx="4.5" ry="5.5" fill="currentColor" />
+              <ellipse id="spec-eye-r" cx="78" cy="53" rx="4.5" ry="5.5" fill="currentColor" />
+              <path id="spec-mouth" d="M48 78 Q60 80 72 78" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+            </svg>
+
+            <div class="metrics-grid">
+              <div class="metric">
+                <span class="metric-label">Cadence</span>
+                <span class="metric-value" id="st-fps">60.0 / 60 fps</span>
+                <span class="metric-sub" id="st-pacer">active</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">Presence</span>
+                <span class="metric-value" id="st-emotion">neutral</span>
+                <span class="metric-sub" id="st-activity">idle</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">Character</span>
+                <span class="metric-value" id="st-model-kind">live2d</span>
+                <span class="metric-sub" id="st-model-outcome">default</span>
+              </div>
+              <div class="metric">
+                <span class="metric-label">Configuration</span>
+                <span class="metric-value" id="st-revision">rev 1</span>
+                <span class="metric-sub" id="st-config-path">~/.config/puppet/config.toml</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <span class="field-label">Expression Preview</span>
+            <div class="pill-grid" id="emotion-pills">
+              <button type="button" class="pill" data-emotion="neutral">Neutral</button>
+              <button type="button" class="pill" data-emotion="happy">Happy</button>
+              <button type="button" class="pill" data-emotion="curious">Curious</button>
+              <button type="button" class="pill" data-emotion="think">Think</button>
+              <button type="button" class="pill" data-emotion="question">Question</button>
+              <button type="button" class="pill" data-emotion="surprised">Surprised</button>
+              <button type="button" class="pill" data-emotion="awkward">Awkward</button>
+              <button type="button" class="pill" data-emotion="sad">Sad</button>
+              <button type="button" class="pill" data-emotion="angry">Angry</button>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button type="button" class="btn" id="act-reset-view">Reset View</button>
+            <button type="button" class="btn" id="act-reload">Reload Disk</button>
+            <button type="button" class="btn" id="act-reset-config">Restore Defaults</button>
+            <button type="button" class="btn btn-strong" id="act-shutdown">Shut Down</button>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section class="row">
+      <div class="prose">
+        <h2>Character Rig and Framing</h2>
+        <p>
+          Selects between 2D Cubism <code>.model3.json</code> rigs and 3D <code>.vrm</code> or
+          <code>.glb</code> humanoids. Scale and planar offsets frame the character inside the
+          window canvas, while camera distance and vertical field of view govern 3D perspective
+          projection. Leaving paths empty resolves the bundled Hiyori rig and local CubismCore
+          library automatically.
+        </p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <svg class="diagram" viewBox="0 0 420 156" aria-label="Framing and camera frustum preview">
+            <rect x="18" y="14" width="164" height="128" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.28" />
+            <line x1="72.6" y1="14" x2="72.6" y2="142" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="2 3" />
+            <line x1="127.3" y1="14" x2="127.3" y2="142" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="2 3" />
+            <line x1="18" y1="56.6" x2="182" y2="56.6" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="2 3" />
+            <line x1="18" y1="99.3" x2="182" y2="99.3" stroke="currentColor" stroke-opacity="0.1" stroke-dasharray="2 3" />
+            <clipPath id="viewport-clip">
+              <rect x="19" y="15" width="162" height="126" rx="5" />
+            </clipPath>
+            <g clip-path="url(#viewport-clip)">
+              <g id="prev-silhouette" transform="translate(100 84) scale(1)">
+                <circle cx="0" cy="-24" r="14" fill="none" stroke="currentColor" stroke-width="1.8" />
+                <path d="M-22 36 C-22 4 -12 -6 0 -6 C12 -6 22 4 22 36" fill="none" stroke="currentColor" stroke-width="1.8" />
+              </g>
+            </g>
+            <text x="24" y="28" class="svg-cap" id="cap-model-kind">LIVE2D</text>
+
+            <line x1="212" y1="18" x2="212" y2="138" stroke="currentColor" stroke-opacity="0.12" />
+
+            <circle cx="242" cy="78" r="4" fill="currentColor" />
+            <line id="prev-fov-top" x1="242" y1="78" x2="386" y2="38" stroke="currentColor" stroke-opacity="0.45" stroke-dasharray="3 3" />
+            <line id="prev-fov-bot" x1="242" y1="78" x2="386" y2="118" stroke="currentColor" stroke-opacity="0.45" stroke-dasharray="3 3" />
+            <line id="prev-cam-plane" x1="330" y1="42" x2="330" y2="114" stroke="currentColor" stroke-width="2" />
+            <text x="236" y="136" class="svg-cap" id="cap-camera">2.20m · 30° FOV</text>
+          </svg>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <span class="field-label">Model Format</span>
+            <div class="segmented" data-enum="model.kind">
+              <button type="button" data-val="live2d">Live2D</button>
+              <button type="button" data-val="vrm">VRM</button>
+            </div>
+          </div>
+
+          <div class="grid-two">
+            <label class="field">
+              <span class="field-label">Model Asset Path</span>
+              <input type="text" class="text-input" data-str="model.model_path" placeholder="Default bundled Hiyori" />
+            </label>
+            <label class="field">
+              <span class="field-label">CubismCore Library Path</span>
+              <input type="text" class="text-input" data-str="model.cubism_lib_path" placeholder="Auto-detect shared library" />
+            </label>
+          </div>
+
+          <label class="slider-row">
+            <span class="slider-head"><span>Scale</span><output id="out-model-scale">1.00×</output></span>
+            <input type="range" min="0.25" max="4.0" step="0.05" data-num="model.scale" />
+          </label>
+
+          <div class="grid-two">
+            <label class="slider-row">
+              <span class="slider-head"><span>Horizontal Offset</span><output id="out-model-offset-x">0.00</output></span>
+              <input type="range" min="-2.0" max="2.0" step="0.02" data-num="model.offset_x" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Vertical Offset</span><output id="out-model-offset-y">0.00</output></span>
+              <input type="range" min="-2.0" max="2.0" step="0.02" data-num="model.offset_y" />
+            </label>
+          </div>
+
+          <div class="grid-two">
+            <label class="slider-row">
+              <span class="slider-head"><span>Camera Distance</span><output id="out-model-cam-dist">2.20</output></span>
+              <input type="range" min="0.5" max="10.0" step="0.1" data-num="model.camera_distance" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Field of View</span><output id="out-model-cam-fov">30°</output></span>
+              <input type="range" min="15" max="90" step="1" data-num="model.camera_fov_deg" />
+            </label>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section class="row">
+      <div class="prose">
+        <h2>Desktop Surface and Hit-Testing</h2>
+        <p>
+          Controls window geometry, desktop placement, surface opacity, and pointer transparency.
+          Pixels below the alpha threshold pass clicks straight to underlying windows, while an
+          eight-pixel perimeter remains active on borderless surfaces for direct edge resizing.
+        </p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <svg class="diagram" viewBox="0 0 420 156" aria-label="Desktop placement and alpha threshold preview">
+            <rect x="18" y="16" width="212" height="124" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.24" />
+            <line x1="18" y1="128" x2="230" y2="128" stroke="currentColor" stroke-opacity="0.12" />
+            <rect id="prev-win-rect" x="30" y="26" width="52" height="68" rx="3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 2" />
+            <text x="26" y="122" class="svg-cap" id="cap-win-geom">450 × 600 at (64, 64)</text>
+
+            <line x1="250" y1="18" x2="250" y2="138" stroke="currentColor" stroke-opacity="0.12" />
+
+            <text x="268" y="34" class="svg-cap">ALPHA HIT THRESHOLD</text>
+            <rect x="268" y="48" width="132" height="22" rx="4" fill="none" stroke="currentColor" stroke-opacity="0.28" />
+            <rect id="prev-alpha-pass" x="269" y="49" width="20" height="20" rx="3" fill="currentColor" fill-opacity="0.08" />
+            <line id="prev-alpha-line" x1="288" y1="44" x2="288" y2="74" stroke="currentColor" stroke-width="2" />
+            <text x="268" y="92" class="svg-cap" id="cap-win-alpha">Pass &lt; 0.15 · Opacity 1.00</text>
+            <text x="268" y="114" class="svg-cap" id="cap-win-flags">TOP · INTERACTIVE · BORDERLESS</text>
+          </svg>
+        </div>
+
+        <div class="controls">
+          <div class="grid-four">
+            <label class="field">
+              <span class="field-label">Width</span>
+              <input type="number" min="160" max="3840" step="10" class="text-input" data-int="window.width" />
+            </label>
+            <label class="field">
+              <span class="field-label">Height</span>
+              <input type="number" min="160" max="2160" step="10" class="text-input" data-int="window.height" />
+            </label>
+            <label class="field">
+              <span class="field-label">Position X</span>
+              <input type="number" min="-4096" max="8192" step="8" class="text-input" data-int="window.pos_x" />
+            </label>
+            <label class="field">
+              <span class="field-label">Position Y</span>
+              <input type="number" min="-4096" max="8192" step="8" class="text-input" data-int="window.pos_y" />
+            </label>
+          </div>
+
+          <div class="grid-two">
+            <label class="slider-row">
+              <span class="slider-head"><span>Surface Opacity</span><output id="out-win-opacity">1.00</output></span>
+              <input type="range" min="0.10" max="1.00" step="0.02" data-num="window.opacity" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Alpha Hit Threshold</span><output id="out-win-alpha">0.15</output></span>
+              <input type="range" min="0.00" max="0.95" step="0.01" data-num="window.alpha_threshold" />
+            </label>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Always on Top</span>
+              <input type="checkbox" class="switch" data-bool="window.always_on_top" />
+            </label>
+            <label class="toggle-row">
+              <span>Click-Through Mode</span>
+              <input type="checkbox" class="switch" data-bool="window.click_through" />
+            </label>
+            <label class="toggle-row">
+              <span>Borderless Frame</span>
+              <input type="checkbox" class="switch" data-bool="window.borderless" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Custom SDL3 Shared Library Path</span>
+            <input type="text" class="text-input" data-str="window.sdl_path" placeholder="System default libSDL3" />
+          </label>
+        </div>
+      </article>
+    </section>
+
+    <section class="row">
+      <div class="prose">
+        <h2>Procedural Motion and Lip-Sync</h2>
+        <p>
+          Governs autonomous life cues including stochastic blinking, micro-saccades, cursor eye
+          tracking, idle respiration, and autoregressive hidden-Markov posture synthesis. When
+          text streams arrive from an agent turn, vowel cadence drives mouth articulation up to
+          the configured apertura ceiling.
+        </p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <svg class="diagram" viewBox="0 0 420 148" aria-label="Procedural motion and lip-sync envelope preview">
+            <line x1="20" y1="48" x2="400" y2="48" stroke="currentColor" stroke-opacity="0.1" />
+            <line x1="20" y1="108" x2="400" y2="108" stroke="currentColor" stroke-opacity="0.1" />
+            <path id="prev-breath-wave" d="" fill="none" stroke="currentColor" stroke-width="1.6" />
+            <line id="prev-lip-cap" x1="20" y1="74" x2="400" y2="74" stroke="currentColor" stroke-opacity="0.35" stroke-dasharray="3 3" />
+            <path id="prev-lip-wave" d="" fill="none" stroke="currentColor" stroke-width="1.8" />
+            <text x="22" y="24" class="svg-cap" id="cap-motion-channels">BLINK · SACCADES · GAZE · BREATH · MAGIC</text>
+            <text x="22" y="134" class="svg-cap" id="cap-lipsync">LIPSYNC GAIN 0.90 · CAP 0.70</text>
+          </svg>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <span class="field-label">Posture Synthesis Profile</span>
+            <div class="segmented" data-enum="motion.magic_profile">
+              <button type="button" data-val="idle_calm">Idle Calm</button>
+              <button type="button" data-val="speaking_excited">Speaking Excited</button>
+            </div>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle-row">
+              <span>Auto Blink</span>
+              <input type="checkbox" class="switch" data-bool="motion.auto_blink" />
+            </label>
+            <label class="toggle-row">
+              <span>Eye Saccades</span>
+              <input type="checkbox" class="switch" data-bool="motion.eye_saccades" />
+            </label>
+            <label class="toggle-row">
+              <span>Cursor Gaze Tracking</span>
+              <input type="checkbox" class="switch" data-bool="motion.cursor_tracking" />
+            </label>
+            <label class="toggle-row">
+              <span>Idle Breathing</span>
+              <input type="checkbox" class="switch" data-bool="motion.idle_breathing" />
+            </label>
+            <label class="toggle-row">
+              <span>Procedural Posture (Magic)</span>
+              <input type="checkbox" class="switch" data-bool="motion.magic_enabled" />
+            </label>
+            <label class="toggle-row">
+              <span>Beat Synchronization</span>
+              <input type="checkbox" class="switch" data-bool="motion.beat_sync_enabled" />
+            </label>
+            <label class="toggle-row">
+              <span>Cadence Lip-Sync</span>
+              <input type="checkbox" class="switch" data-bool="motion.lipsync_enabled" />
+            </label>
+          </div>
+
+          <div class="grid-two">
+            <label class="slider-row">
+              <span class="slider-head"><span>Lip-Sync Gain</span><output id="out-lip-gain">0.90</output></span>
+              <input type="range" min="0.10" max="3.00" step="0.05" data-num="motion.lipsync_gain" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Lip-Sync Ceiling</span><output id="out-lip-cap">0.70</output></span>
+              <input type="range" min="0.10" max="1.00" step="0.05" data-num="motion.lipsync_cap" />
+            </label>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section class="row">
+      <div class="prose">
+        <h2>Adaptive Frame Pacing</h2>
+        <p>
+          Balances animation fluidity against idle power draw. Active interactions and agent
+          turns render at the active rate, transition down to the idle shelf once the inactivity
+          window elapses, and suspend to zero frames per second whenever occluded or behind
+          fullscreen work.
+        </p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <svg class="diagram" viewBox="0 0 420 136" aria-label="Frame pacing step curve">
+            <line x1="24" y1="108" x2="396" y2="108" stroke="currentColor" stroke-opacity="0.18" />
+            <path id="prev-fps-step" d="M24 34 L156 34 L156 82 L292 82 L292 108 L396 108" fill="none" stroke="currentColor" stroke-width="2" />
+            <text x="26" y="24" class="svg-cap" id="cap-fps-active">ACTIVE 60 FPS</text>
+            <text x="162" y="72" class="svg-cap" id="cap-fps-idle">IDLE 20 FPS AFTER 3.0S</text>
+            <text x="298" y="100" class="svg-cap" id="cap-fps-pause">SUSPENDED 0 FPS</text>
+          </svg>
+        </div>
+
+        <div class="controls">
+          <div class="grid-three">
+            <label class="slider-row">
+              <span class="slider-head"><span>Active FPS</span><output id="out-fps-active">60</output></span>
+              <input type="range" min="15" max="240" step="5" data-int="performance.active_fps" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Idle FPS</span><output id="out-fps-idle">20</output></span>
+              <input type="range" min="1" max="120" step="1" data-int="performance.idle_fps" />
+            </label>
+            <label class="slider-row">
+              <span class="slider-head"><span>Idle Timeout</span><output id="out-fps-timeout">3.0s</output></span>
+              <input type="range" min="0.2" max="60.0" step="0.2" data-num="performance.idle_timeout_sec" />
+            </label>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Pause Rendering When Window Is Occluded</span>
+              <input type="checkbox" class="switch" data-bool="performance.pause_when_occluded" />
+            </label>
+            <label class="toggle-row">
+              <span>Pause Rendering During Fullscreen Applications</span>
+              <input type="checkbox" class="switch" data-bool="performance.pause_on_fullscreen" />
+            </label>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <section class="row">
+      <div class="prose">
+        <h2>ACP Session and Web Endpoint</h2>
+        <p>
+          Connects <code>puppet</code> to an Agent Client Protocol harness subprocess over
+          <code>NDJSON</code> standard streams, mapping reasoning chunks, tool execution, and
+          permission prompts into avatar states. Also configures the local HTTP listener that
+          serves this page on startup.
+        </p>
+      </div>
+
+      <article class="card">
+        <div class="preview">
+          <svg class="diagram" viewBox="0 0 420 124" aria-label="ACP and HTTP topology preview">
+            <rect x="18" y="34" width="108" height="52" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.35" />
+            <text x="30" y="56" class="svg-cap">ACP HARNESS</text>
+            <text x="30" y="74" class="svg-cap" id="cap-acp-state">IDLE · V2</text>
+
+            <line x1="126" y1="60" x2="164" y2="60" stroke="currentColor" stroke-width="1.5" />
+
+            <rect x="164" y="26" width="104" height="68" rx="6" fill="none" stroke="currentColor" stroke-width="1.6" />
+            <text x="180" y="54" class="svg-cap">PUPPET</text>
+            <text x="180" y="74" class="svg-cap" id="cap-acp-frames">0 FRAMES</text>
+
+            <line x1="268" y1="60" x2="304" y2="60" stroke="currentColor" stroke-width="1.5" />
+
+            <rect x="304" y="34" width="98" height="52" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.35" />
+            <text x="316" y="56" class="svg-cap">WEB ENDPOINT</text>
+            <text x="316" y="74" class="svg-cap" id="cap-web-bind">127.0.0.1:4173</text>
+          </svg>
+        </div>
+
+        <div class="controls">
+          <div class="field">
+            <span class="field-label">ACP Wire Protocol Preference</span>
+            <div class="segmented" data-enum="acp.protocol">
+              <button type="button" data-val="auto">Auto</button>
+              <button type="button" data-val="v2">ACP v2</button>
+              <button type="button" data-val="v1">ACP v1</button>
+            </div>
+          </div>
+
+          <div class="grid-two">
+            <label class="field">
+              <span class="field-label">Managed Agent Command</span>
+              <input type="text" class="text-input" data-str="acp.command" placeholder="e.g. agy acp" />
+            </label>
+            <label class="field">
+              <span class="field-label">Agent Working Directory</span>
+              <input type="text" class="text-input" data-str="acp.cwd" placeholder="Inherit current directory" />
+            </label>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Enable Managed ACP Subprocess</span>
+              <input type="checkbox" class="switch" data-bool="acp.enabled" />
+            </label>
+            <label class="toggle-row">
+              <span>Auto-Approve Read-Only Tool Permission Requests</span>
+              <input type="checkbox" class="switch" data-bool="acp.auto_approve_readonly" />
+            </label>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="grid-two">
+            <label class="field">
+              <span class="field-label">HTTP Bind Host</span>
+              <input type="text" class="text-input" data-str="web.host" placeholder="127.0.0.1" />
+            </label>
+            <label class="field">
+              <span class="field-label">HTTP Bind Port</span>
+              <input type="number" min="0" max="65535" step="1" class="text-input" data-int="web.port" />
+            </label>
+          </div>
+
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <span>Fallback to Ephemeral Port When Busy</span>
+              <input type="checkbox" class="switch" data-bool="web.fallback_ephemeral" />
+            </label>
+            <label class="toggle-row">
+              <span>Open Web Interface in Browser on Startup</span>
+              <input type="checkbox" class="switch" data-bool="web.open_browser" />
+            </label>
+          </div>
+
+          <div class="action-bar">
+            <button type="button" class="btn" id="act-reset-acp">Reset ACP Session State</button>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

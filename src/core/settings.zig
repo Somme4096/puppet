@@ -485,7 +485,9 @@ pub const AppSettings = struct {
         const w = &out.writer;
 
         try w.writeAll("# puppet configuration\n");
-        try toml.writeStringArrayField(w, "includes", includes);
+        if (includes.len > 0) {
+            try toml.writeStringArrayField(w, "includes", includes);
+        }
         try w.writeByte('\n');
 
         try toml.writeSection(w, "model");

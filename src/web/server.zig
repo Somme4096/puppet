@@ -41,36 +41,16 @@ const toml_api_headers = [_]std.http.Header{
     .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type" },
 };
 
-const landing_html =
-    \\<!doctype html>
-    \\<html lang="en">
-    \\<head>
-    \\<meta charset="utf-8" />
-    \\<meta name="viewport" content="width=device-width, initial-scale=1" />
-    \\<title>Puppet Web Server</title>
-    \\<style>
-    \\body{font-family:system-ui,-apple-system,sans-serif;background:#0f1115;color:#eef2f8;margin:0;padding:40px 24px;line-height:1.6}
-    \\main{max-width:720px;margin:0 auto;background:#171a21;border:1px solid #2b3140;border-radius:12px;padding:28px}
-    \\h1{margin-top:0;font-size:1.35rem}
-    \\code{background:#232836;padding:2px 6px;border-radius:4px;font-size:0.9rem}
-    \\ul{padding-left:20px}
-    \\</style>
-    \\</head>
-    \\<body>
-    \\<main>
-    \\<h1>Puppet Configuration Server Active</h1>
-    \\<p>The HTTP configuration server is managing the XDG TOML configuration file set while the WebUI frontend is detached for redesign.</p>
-    \\<ul>
-    \\<li><code>GET / PUT / PATCH /api/config</code> and <code>GET / PUT /api/config/toml</code></li>
-    \\<li><code>GET /api/config/files</code> and <code>GET / PUT / DELETE /api/config/files/&lt;path.toml&gt;</code></li>
-    \\<li><code>POST /api/config/reload</code> and <code>POST /api/config/reset</code></li>
-    \\<li><code>POST /api/runtime/emotion</code>, <code>POST /api/runtime/reset-view</code>, <code>POST /api/runtime/shutdown</code></li>
-    \\<li><code>POST /api/acp/ingest</code>, <code>POST /api/acp/reset</code>, <code>GET /api/status</code>, <code>GET /api/health</code></li>
-    \\</ul>
-    \\</main>
-    \\</body>
-    \\</html>
-;
+const embedded_index_html = @embedFile("ui/index.html");
+const embedded_styles_css = @embedFile("ui/styles.css");
+const embedded_app_js = @embedFile("ui/app.js");
+
+fn embeddedAssetForPath(rel_path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, rel_path, "index.html")) return embedded_index_html;
+    if (std.mem.eql(u8, rel_path, "styles.css")) return embedded_styles_css;
+    if (std.mem.eql(u8, rel_path, "app.js")) return embedded_app_js;
+    return null;
+}
 
 const ConnCtx = struct {
     srv: *ConfigServer,
@@ -569,47 +549,52 @@ pub const ConfigServer = struct {
         const is_spa_route = is_index or isSpaRoutePath(rel_path);
 
         if (self.static_dir) |dir_path| {
-            var dir = std.Io.Dir.cwd().openDir(self.io, dir_path, .{}) catch {
+            if (std.Io.Dir.cwd().openDir(self.io, dir_path, .{})) |opened| {
+                var dir = opened;
+                defer dir.close(self.io);
+
+                if (dir.readFileAlloc(self.io, rel_path, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
+                    defer self.gpa.free(bytes);
+                    const mime = mimeTypeForPath(rel_path);
+                    const cache = cacheControlForPath(rel_path);
+                    const headers = [_]std.http.Header{
+                        .{ .name = "Content-Type", .value = mime },
+                        .{ .name = "Cache-Control", .value = cache },
+                        .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+                    };
+                    req.respond(bytes, .{
+                        .status = .ok,
+                        .keep_alive = keep_alive,
+                        .extra_headers = &headers,
+                    }) catch return false;
+                    return true;
+                } else |_| {}
+
                 if (is_spa_route) {
-                    return respondHtml(req, landing_html, keep_alive);
+                    if (dir.readFileAlloc(self.io, "index.html", self.gpa, .limited(4 * 1024 * 1024))) |index_bytes| {
+                        defer self.gpa.free(index_bytes);
+                        return respondHtml(req, index_bytes, keep_alive);
+                    } else |_| {}
                 }
-                respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
-                return true;
-            };
-            defer dir.close(self.io);
-
-            if (dir.readFileAlloc(self.io, rel_path, self.gpa, .limited(16 * 1024 * 1024))) |bytes| {
-                defer self.gpa.free(bytes);
-                const mime = mimeTypeForPath(rel_path);
-                const cache = cacheControlForPath(rel_path);
-                const headers = [_]std.http.Header{
-                    .{ .name = "Content-Type", .value = mime },
-                    .{ .name = "Cache-Control", .value = cache },
-                    .{ .name = "Access-Control-Allow-Origin", .value = "*" },
-                };
-                req.respond(bytes, .{
-                    .status = .ok,
-                    .keep_alive = keep_alive,
-                    .extra_headers = &headers,
-                }) catch return false;
-                return true;
             } else |_| {}
+        }
 
-            if (is_spa_route) {
-                if (dir.readFileAlloc(self.io, "index.html", self.gpa, .limited(4 * 1024 * 1024))) |index_bytes| {
-                    defer self.gpa.free(index_bytes);
-                    return respondHtml(req, index_bytes, keep_alive);
-                } else |_| {
-                    return respondHtml(req, landing_html, keep_alive);
-                }
-            }
-
-            respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
+        if (embeddedAssetForPath(rel_path)) |embedded_bytes| {
+            const headers = [_]std.http.Header{
+                .{ .name = "Content-Type", .value = mimeTypeForPath(rel_path) },
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+            };
+            req.respond(embedded_bytes, .{
+                .status = .ok,
+                .keep_alive = keep_alive,
+                .extra_headers = &headers,
+            }) catch return false;
             return true;
         }
 
         if (is_spa_route) {
-            return respondHtml(req, landing_html, keep_alive);
+            return respondHtml(req, embedded_index_html, keep_alive);
         }
         respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
         return true;
@@ -1054,7 +1039,7 @@ test "ConfigServer serves TOML file-set CRUD, JSON config patches, runtime actio
     }.property, .{ .trials = 6 });
 }
 
-test "ConfigServer serves landing HTML when no WebUI static_dir is configured" {
+test "ConfigServer serves embedded Vanilla ESM WebUI when no static_dir is configured" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             _ = smith;
@@ -1079,7 +1064,17 @@ test "ConfigServer serves landing HTML when no WebUI static_dir is configured" {
             defer root_page.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
-            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "/api/config") != null);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "src=\"/app.js\"") != null);
+
+            var css_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/styles.css", null, null);
+            defer css_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, css_resp.status);
+            try std.testing.expectEqualStrings("text/css", css_resp.content_type);
+
+            var js_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/app.js", null, null);
+            defer js_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, js_resp.status);
+            try std.testing.expectEqualStrings("application/javascript", js_resp.content_type);
         }
     }.property, .{ .trials = 3 });
 }
