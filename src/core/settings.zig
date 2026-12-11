@@ -306,10 +306,78 @@ const PatchAppSettings = struct {
     web: ?PatchWeb = null,
 };
 
-pub const ConfigError = toml.ParseError || error{
-    UnknownSection,
-    UnknownKey,
-    TypeMismatch,
+const TomlModelPatch = struct {
+    kind: ?avatar.AvatarModelType = null,
+    model_path: ?[]const u8 = null,
+    cubism_lib_path: ?[]const u8 = null,
+    scale: ?f32 = null,
+    offset_x: ?f32 = null,
+    offset_y: ?f32 = null,
+    camera_distance: ?f32 = null,
+    camera_fov_deg: ?f32 = null,
+};
+
+const TomlMotionPatch = struct {
+    auto_blink: ?bool = null,
+    eye_saccades: ?bool = null,
+    cursor_tracking: ?bool = null,
+    idle_breathing: ?bool = null,
+    magic_enabled: ?bool = null,
+    magic_profile: ?MagicProfile = null,
+    lipsync_enabled: ?bool = null,
+    lipsync_gain: ?f32 = null,
+    lipsync_cap: ?f32 = null,
+    beat_sync_enabled: ?bool = null,
+};
+
+const TomlWindowPatch = struct {
+    width: ?u32 = null,
+    height: ?u32 = null,
+    pos_x: ?i32 = null,
+    pos_y: ?i32 = null,
+    always_on_top: ?bool = null,
+    click_through: ?bool = null,
+    alpha_threshold: ?f32 = null,
+    opacity: ?f32 = null,
+    borderless: ?bool = null,
+    sdl_path: ?[]const u8 = null,
+};
+
+const TomlPerformancePatch = struct {
+    active_fps: ?u16 = null,
+    idle_fps: ?u16 = null,
+    idle_timeout_sec: ?f32 = null,
+    pause_when_occluded: ?bool = null,
+    pause_on_fullscreen: ?bool = null,
+};
+
+const TomlAcpPatch = struct {
+    enabled: ?bool = null,
+    protocol: ?AcpProtocolPreference = null,
+    command: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    auto_approve_readonly: ?bool = null,
+};
+
+const TomlWebPatch = struct {
+    host: ?[]const u8 = null,
+    port: ?u16 = null,
+    fallback_ephemeral: ?bool = null,
+    open_browser: ?bool = null,
+    static_dir: ?[]const u8 = null,
+};
+
+const TomlConfigPatch = struct {
+    includes: ?[]const []const u8 = null,
+    model: ?TomlModelPatch = null,
+    motion: ?TomlMotionPatch = null,
+    window: ?TomlWindowPatch = null,
+    performance: ?TomlPerformancePatch = null,
+    acp: ?TomlAcpPatch = null,
+    web: ?TomlWebPatch = null,
+};
+
+pub const ConfigError = error{
     InvalidEnumValue,
     OutOfRange,
     NestedIncludesNotAllowed,
@@ -326,80 +394,12 @@ fn setDiag(diag: ?*toml.Diagnostic, line: usize, message: []const u8) void {
     }
 }
 
-fn expectString(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError![]const u8 {
-    return switch (val) {
-        .string => |s| s,
-        else => {
-            setDiag(diag, line, "expected string value");
-            return error.TypeMismatch;
-        },
-    };
-}
-
-fn expectBool(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError!bool {
-    return switch (val) {
-        .boolean => |b| b,
-        else => {
-            setDiag(diag, line, "expected boolean value");
-            return error.TypeMismatch;
-        },
-    };
-}
-
-fn expectF32(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError!f32 {
-    return switch (val) {
-        .float => |f| blk: {
-            if (!std.math.isFinite(f)) {
-                setDiag(diag, line, "expected finite number");
-                return error.OutOfRange;
-            }
-            break :blk @floatCast(f);
-        },
-        .integer => |i| @floatFromInt(i),
-        else => {
-            setDiag(diag, line, "expected numeric value");
-            return error.TypeMismatch;
-        },
-    };
-}
-
-fn expectU32(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError!u32 {
-    return switch (val) {
-        .integer => |i| std.math.cast(u32, i) orelse {
-            setDiag(diag, line, "integer out of range for unsigned 32-bit field");
-            return error.OutOfRange;
-        },
-        else => {
-            setDiag(diag, line, "expected integer value");
-            return error.TypeMismatch;
-        },
-    };
-}
-
-fn expectU16(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError!u16 {
-    return switch (val) {
-        .integer => |i| std.math.cast(u16, i) orelse {
-            setDiag(diag, line, "integer out of range for 16-bit field");
-            return error.OutOfRange;
-        },
-        else => {
-            setDiag(diag, line, "expected integer value");
-            return error.TypeMismatch;
-        },
-    };
-}
-
-fn expectI32(val: toml.Value, line: usize, diag: ?*toml.Diagnostic) ConfigError!i32 {
-    return switch (val) {
-        .integer => |i| std.math.cast(i32, i) orelse {
-            setDiag(diag, line, "integer out of range for signed 32-bit field");
-            return error.OutOfRange;
-        },
-        else => {
-            setDiag(diag, line, "expected integer value");
-            return error.TypeMismatch;
-        },
-    };
+fn ensureFiniteF32(v: f32, diag: ?*toml.Diagnostic) error{OutOfRange}!f32 {
+    if (!std.math.isFinite(v)) {
+        setDiag(diag, 1, "expected finite floating-point number");
+        return error.OutOfRange;
+    }
+    return v;
 }
 
 pub fn validateRelativeTomlPath(rel_path: []const u8) ConfigError!void {
@@ -551,185 +551,99 @@ pub const AppSettings = struct {
         return out.toOwnedSlice();
     }
 
-    pub fn applyTomlDocument(
+    pub fn applyTomlSliceWithIncludes(
         self: *AppSettings,
-        doc: *const toml.Document,
+        gpa: std.mem.Allocator,
+        bytes: []const u8,
         allow_includes: bool,
         out_includes: ?*std.ArrayList([]u8),
-        gpa: std.mem.Allocator,
         diag: ?*toml.Diagnostic,
-    ) ConfigError!void {
-        for (doc.entries) |entry| {
-            const sec = entry.section;
-            const key = entry.key;
-            const val = entry.value;
-            const line = entry.line;
+    ) !void {
+        var parsed = try toml.parseStruct(TomlConfigPatch, gpa, bytes, true, diag);
+        defer parsed.deinit();
+        const patch = parsed.value;
 
-            if (sec.len == 0) {
-                if (!std.mem.eql(u8, key, "includes")) {
-                    setDiag(diag, line, "unknown root key");
-                    return error.UnknownKey;
-                }
-                if (!allow_includes) {
-                    setDiag(diag, line, "includes is only permitted in primary config.toml");
-                    return error.NestedIncludesNotAllowed;
-                }
-                const list = switch (val) {
-                    .string_array => |arr| arr,
-                    else => {
-                        setDiag(diag, line, "includes must be an array of relative .toml file paths");
-                        return error.TypeMismatch;
-                    },
+        var next = self.*;
+        if (patch.includes) |list| {
+            if (!allow_includes) {
+                setDiag(diag, 1, "includes is only permitted in primary config.toml");
+                return error.NestedIncludesNotAllowed;
+            }
+            for (list) |rel| {
+                validateRelativeTomlPath(rel) catch |err| {
+                    setDiag(diag, 1, "invalid relative .toml include path");
+                    return err;
                 };
-                for (list) |rel| {
-                    validateRelativeTomlPath(rel) catch |err| {
-                        setDiag(diag, line, "invalid relative .toml include path");
-                        return err;
-                    };
-                    if (std.mem.eql(u8, rel, primary_file_name)) {
-                        setDiag(diag, line, "config.toml cannot include itself");
-                        return error.SelfIncludeNotAllowed;
-                    }
-                    if (out_includes) |dst| {
-                        const copy = try gpa.dupe(u8, rel);
-                        errdefer gpa.free(copy);
-                        try dst.append(gpa, copy);
-                    }
+                if (std.mem.eql(u8, rel, primary_file_name)) {
+                    setDiag(diag, 1, "config.toml cannot include itself");
+                    return error.SelfIncludeNotAllowed;
                 }
-            } else if (std.mem.eql(u8, sec, "model")) {
-                if (std.mem.eql(u8, key, "kind")) {
-                    const s = try expectString(val, line, diag);
-                    self.model.kind = std.meta.stringToEnum(avatar.AvatarModelType, s) orelse {
-                        setDiag(diag, line, "model.kind must be 'live2d' or 'vrm'");
-                        return error.InvalidEnumValue;
-                    };
-                } else if (std.mem.eql(u8, key, "model_path")) {
-                    self.model.setModelPath(try expectString(val, line, diag));
-                } else if (std.mem.eql(u8, key, "cubism_lib_path")) {
-                    self.model.setCubismLibPath(try expectString(val, line, diag));
-                } else if (std.mem.eql(u8, key, "scale")) {
-                    self.model.scale = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "offset_x")) {
-                    self.model.offset_x = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "offset_y")) {
-                    self.model.offset_y = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "camera_distance")) {
-                    self.model.camera_distance = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "camera_fov_deg")) {
-                    self.model.camera_fov_deg = try expectF32(val, line, diag);
-                } else {
-                    setDiag(diag, line, "unknown key in [model]");
-                    return error.UnknownKey;
+                if (out_includes) |dst| {
+                    const copy = try gpa.dupe(u8, rel);
+                    errdefer gpa.free(copy);
+                    try dst.append(gpa, copy);
                 }
-            } else if (std.mem.eql(u8, sec, "motion")) {
-                if (std.mem.eql(u8, key, "auto_blink")) {
-                    self.motion.auto_blink = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "eye_saccades")) {
-                    self.motion.eye_saccades = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "cursor_tracking")) {
-                    self.motion.cursor_tracking = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "idle_breathing")) {
-                    self.motion.idle_breathing = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "magic_enabled")) {
-                    self.motion.magic_enabled = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "magic_profile")) {
-                    const s = try expectString(val, line, diag);
-                    self.motion.magic_profile = std.meta.stringToEnum(MagicProfile, s) orelse {
-                        setDiag(diag, line, "motion.magic_profile must be 'idle_calm' or 'speaking_excited'");
-                        return error.InvalidEnumValue;
-                    };
-                } else if (std.mem.eql(u8, key, "lipsync_enabled")) {
-                    self.motion.lipsync_enabled = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "lipsync_gain")) {
-                    self.motion.lipsync_gain = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "lipsync_cap")) {
-                    self.motion.lipsync_cap = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "beat_sync_enabled")) {
-                    self.motion.beat_sync_enabled = try expectBool(val, line, diag);
-                } else {
-                    setDiag(diag, line, "unknown key in [motion]");
-                    return error.UnknownKey;
-                }
-            } else if (std.mem.eql(u8, sec, "window")) {
-                if (std.mem.eql(u8, key, "width")) {
-                    self.window.width = try expectU32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "height")) {
-                    self.window.height = try expectU32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "pos_x")) {
-                    self.window.pos_x = try expectI32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "pos_y")) {
-                    self.window.pos_y = try expectI32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "always_on_top")) {
-                    self.window.always_on_top = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "click_through")) {
-                    self.window.click_through = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "alpha_threshold")) {
-                    self.window.alpha_threshold = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "opacity")) {
-                    self.window.opacity = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "borderless")) {
-                    self.window.borderless = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "sdl_path")) {
-                    self.window.setSdlPath(try expectString(val, line, diag));
-                } else {
-                    setDiag(diag, line, "unknown key in [window]");
-                    return error.UnknownKey;
-                }
-            } else if (std.mem.eql(u8, sec, "performance")) {
-                if (std.mem.eql(u8, key, "active_fps")) {
-                    self.performance.active_fps = try expectU16(val, line, diag);
-                } else if (std.mem.eql(u8, key, "idle_fps")) {
-                    self.performance.idle_fps = try expectU16(val, line, diag);
-                } else if (std.mem.eql(u8, key, "idle_timeout_sec")) {
-                    self.performance.idle_timeout_sec = try expectF32(val, line, diag);
-                } else if (std.mem.eql(u8, key, "pause_when_occluded")) {
-                    self.performance.pause_when_occluded = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "pause_on_fullscreen")) {
-                    self.performance.pause_on_fullscreen = try expectBool(val, line, diag);
-                } else {
-                    setDiag(diag, line, "unknown key in [performance]");
-                    return error.UnknownKey;
-                }
-            } else if (std.mem.eql(u8, sec, "acp")) {
-                if (std.mem.eql(u8, key, "enabled")) {
-                    self.acp.enabled = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "protocol")) {
-                    const s = try expectString(val, line, diag);
-                    self.acp.protocol = std.meta.stringToEnum(AcpProtocolPreference, s) orelse {
-                        setDiag(diag, line, "acp.protocol must be 'auto', 'v1', or 'v2'");
-                        return error.InvalidEnumValue;
-                    };
-                } else if (std.mem.eql(u8, key, "command")) {
-                    self.acp.setCommand(try expectString(val, line, diag));
-                } else if (std.mem.eql(u8, key, "cwd")) {
-                    self.acp.setCwd(try expectString(val, line, diag));
-                } else if (std.mem.eql(u8, key, "auto_approve_readonly")) {
-                    self.acp.auto_approve_readonly = try expectBool(val, line, diag);
-                } else {
-                    setDiag(diag, line, "unknown key in [acp]");
-                    return error.UnknownKey;
-                }
-            } else if (std.mem.eql(u8, sec, "web")) {
-                if (std.mem.eql(u8, key, "host")) {
-                    self.web.setHost(try expectString(val, line, diag));
-                } else if (std.mem.eql(u8, key, "port")) {
-                    self.web.port = try expectU16(val, line, diag);
-                } else if (std.mem.eql(u8, key, "fallback_ephemeral")) {
-                    self.web.fallback_ephemeral = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "open_browser")) {
-                    self.web.open_browser = try expectBool(val, line, diag);
-                } else if (std.mem.eql(u8, key, "static_dir")) {
-                    self.web.setStaticDir(try expectString(val, line, diag));
-                } else {
-                    setDiag(diag, line, "unknown key in [web]");
-                    return error.UnknownKey;
-                }
-            } else {
-                setDiag(diag, line, "unknown configuration section");
-                return error.UnknownSection;
             }
         }
-        self.sanitize();
+
+        if (patch.model) |m| {
+            if (m.kind) |v| next.model.kind = v;
+            if (m.model_path) |p| next.model.setModelPath(p);
+            if (m.cubism_lib_path) |p| next.model.setCubismLibPath(p);
+            if (m.scale) |v| next.model.scale = try ensureFiniteF32(v, diag);
+            if (m.offset_x) |v| next.model.offset_x = try ensureFiniteF32(v, diag);
+            if (m.offset_y) |v| next.model.offset_y = try ensureFiniteF32(v, diag);
+            if (m.camera_distance) |v| next.model.camera_distance = try ensureFiniteF32(v, diag);
+            if (m.camera_fov_deg) |v| next.model.camera_fov_deg = try ensureFiniteF32(v, diag);
+        }
+        if (patch.motion) |m| {
+            if (m.auto_blink) |v| next.motion.auto_blink = v;
+            if (m.eye_saccades) |v| next.motion.eye_saccades = v;
+            if (m.cursor_tracking) |v| next.motion.cursor_tracking = v;
+            if (m.idle_breathing) |v| next.motion.idle_breathing = v;
+            if (m.magic_enabled) |v| next.motion.magic_enabled = v;
+            if (m.magic_profile) |v| next.motion.magic_profile = v;
+            if (m.lipsync_enabled) |v| next.motion.lipsync_enabled = v;
+            if (m.lipsync_gain) |v| next.motion.lipsync_gain = try ensureFiniteF32(v, diag);
+            if (m.lipsync_cap) |v| next.motion.lipsync_cap = try ensureFiniteF32(v, diag);
+            if (m.beat_sync_enabled) |v| next.motion.beat_sync_enabled = v;
+        }
+        if (patch.window) |w| {
+            if (w.width) |v| next.window.width = v;
+            if (w.height) |v| next.window.height = v;
+            if (w.pos_x) |v| next.window.pos_x = v;
+            if (w.pos_y) |v| next.window.pos_y = v;
+            if (w.always_on_top) |v| next.window.always_on_top = v;
+            if (w.click_through) |v| next.window.click_through = v;
+            if (w.alpha_threshold) |v| next.window.alpha_threshold = try ensureFiniteF32(v, diag);
+            if (w.opacity) |v| next.window.opacity = try ensureFiniteF32(v, diag);
+            if (w.borderless) |v| next.window.borderless = v;
+            if (w.sdl_path) |p| next.window.setSdlPath(p);
+        }
+        if (patch.performance) |p| {
+            if (p.active_fps) |v| next.performance.active_fps = v;
+            if (p.idle_fps) |v| next.performance.idle_fps = v;
+            if (p.idle_timeout_sec) |v| next.performance.idle_timeout_sec = try ensureFiniteF32(v, diag);
+            if (p.pause_when_occluded) |v| next.performance.pause_when_occluded = v;
+            if (p.pause_on_fullscreen) |v| next.performance.pause_on_fullscreen = v;
+        }
+        if (patch.acp) |a| {
+            if (a.enabled) |v| next.acp.enabled = v;
+            if (a.protocol) |v| next.acp.protocol = v;
+            if (a.command) |c| next.acp.setCommand(c);
+            if (a.cwd) |c| next.acp.setCwd(c);
+            if (a.auto_approve_readonly) |v| next.acp.auto_approve_readonly = v;
+        }
+        if (patch.web) |wb| {
+            if (wb.host) |h| next.web.setHost(h);
+            if (wb.port) |v| next.web.port = v;
+            if (wb.fallback_ephemeral) |v| next.web.fallback_ephemeral = v;
+            if (wb.open_browser) |v| next.web.open_browser = v;
+            if (wb.static_dir) |d| next.web.setStaticDir(d);
+        }
+
+        next.sanitize();
+        self.* = next;
     }
 
     pub fn applyTomlSlice(
@@ -738,17 +652,15 @@ pub const AppSettings = struct {
         bytes: []const u8,
         allow_includes: bool,
         diag: ?*toml.Diagnostic,
-    ) ConfigError!void {
-        var doc = try toml.parse(gpa, bytes, diag);
-        defer doc.deinit();
-        try self.applyTomlDocument(&doc, allow_includes, null, gpa, diag);
+    ) !void {
+        try self.applyTomlSliceWithIncludes(gpa, bytes, allow_includes, null, diag);
     }
 
     pub fn fromTomlSlice(
         gpa: std.mem.Allocator,
         bytes: []const u8,
         diag: ?*toml.Diagnostic,
-    ) ConfigError!AppSettings {
+    ) !AppSettings {
         var out: AppSettings = .default();
         try out.applyTomlSlice(gpa, bytes, true, diag);
         return out;
@@ -1008,9 +920,7 @@ pub fn loadConfigSetFromDir(
 
     if (cwd.readFileAlloc(io, primary_path, gpa, .limited(1024 * 1024))) |raw_primary| {
         defer gpa.free(raw_primary);
-        var doc = try toml.parse(gpa, raw_primary, diag);
-        defer doc.deinit();
-        try settings.applyTomlDocument(&doc, true, &includes, gpa, diag);
+        try settings.applyTomlSliceWithIncludes(gpa, raw_primary, true, &includes, diag);
         const copy_name = try gpa.dupe(u8, primary_file_name);
         errdefer gpa.free(copy_name);
         try loaded_files.append(gpa, copy_name);
@@ -1042,9 +952,7 @@ pub fn loadConfigSetFromDir(
         };
         defer gpa.free(raw_inc);
 
-        var doc = try toml.parse(gpa, raw_inc, diag);
-        defer doc.deinit();
-        try settings.applyTomlDocument(&doc, false, null, gpa, diag);
+        try settings.applyTomlSliceWithIncludes(gpa, raw_inc, false, null, diag);
         const copy_name = try gpa.dupe(u8, inc_rel);
         errdefer gpa.free(copy_name);
         try loaded_files.append(gpa, copy_name);
@@ -1082,9 +990,7 @@ pub fn loadConfigSetFromDir(
             const raw_dropin = try cwd.readFileAlloc(io, full_path, gpa, .limited(1024 * 1024));
             defer gpa.free(raw_dropin);
 
-            var doc = try toml.parse(gpa, raw_dropin, diag);
-            defer doc.deinit();
-            try settings.applyTomlDocument(&doc, false, null, gpa, diag);
+            try settings.applyTomlSliceWithIncludes(gpa, raw_dropin, false, null, diag);
             const copy_name = try gpa.dupe(u8, rel);
             errdefer gpa.free(copy_name);
             try loaded_files.append(gpa, copy_name);
@@ -1119,12 +1025,8 @@ pub fn savePrimarySettingsToDir(
     if (preserve_includes) {
         if (cwd.readFileAlloc(io, primary_path, gpa, .limited(1024 * 1024))) |existing| {
             defer gpa.free(existing);
-            if (toml.parse(gpa, existing, null)) |parsed_doc| {
-                var doc = parsed_doc;
-                defer doc.deinit();
-                var dummy: AppSettings = .default();
-                dummy.applyTomlDocument(&doc, true, &preserved, gpa, null) catch {};
-            } else |_| {}
+            var dummy: AppSettings = .default();
+            dummy.applyTomlSliceWithIncludes(gpa, existing, true, &preserved, null) catch {};
         } else |_| {}
     }
 
@@ -1216,14 +1118,17 @@ pub fn writeConfigFileValidated(
     try validateRelativeTomlPath(rel_path);
     const is_primary = std.mem.eql(u8, rel_path, primary_file_name);
 
-    var doc = try toml.parse(gpa, content, diag);
-    defer doc.deinit();
-
     var candidate_includes: std.ArrayList([]u8) = .empty;
     defer freeStringList(gpa, &candidate_includes);
 
     var probe: AppSettings = .default();
-    try probe.applyTomlDocument(&doc, is_primary, if (is_primary) &candidate_includes else null, gpa, diag);
+    try probe.applyTomlSliceWithIncludes(
+        gpa,
+        content,
+        is_primary,
+        if (is_primary) &candidate_includes else null,
+        diag,
+    );
 
     const cwd = std.Io.Dir.cwd();
     for (candidate_includes.items) |inc_rel| {
@@ -1268,18 +1173,14 @@ pub fn deleteConfigFile(
 
     if (cwd.readFileAlloc(io, primary_path, gpa, .limited(1024 * 1024))) |raw_primary| {
         defer gpa.free(raw_primary);
-        if (toml.parse(gpa, raw_primary, null)) |parsed_doc| {
-            var doc = parsed_doc;
-            defer doc.deinit();
-            var incs: std.ArrayList([]u8) = .empty;
-            defer freeStringList(gpa, &incs);
-            var dummy: AppSettings = .default();
-            if (dummy.applyTomlDocument(&doc, true, &incs, gpa, null)) |_| {
-                if (containsString(incs.items, rel_path)) {
-                    setDiag(diag, 1, "cannot delete a file still referenced by includes in config.toml");
-                    return error.ConfigFileStillIncluded;
-                }
-            } else |_| {}
+        var incs: std.ArrayList([]u8) = .empty;
+        defer freeStringList(gpa, &incs);
+        var dummy: AppSettings = .default();
+        if (dummy.applyTomlSliceWithIncludes(gpa, raw_primary, true, &incs, null)) |_| {
+            if (containsString(incs.items, rel_path)) {
+                setDiag(diag, 1, "cannot delete a file still referenced by includes in config.toml");
+                return error.ConfigFileStillIncluded;
+            }
         } else |_| {}
     } else |_| {}
 

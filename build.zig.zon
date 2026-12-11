@@ -3,7 +3,12 @@
     .version = "0.0.0",
     .fingerprint = 0xfbfe21d604addf2f,
     .minimum_zig_version = "0.17.1",
-    .dependencies = .{},
+    .dependencies = .{
+        .toml = .{
+            .url = "git+https://github.com/sam701/zig-toml#9a208ed4793f7eed243194aa8e189265dd9e8f74",
+            .hash = "toml-0.3.0-bV14BZeoAQAoEGgc6JzRDesbSETw5kcVEABQdwZzha8J",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

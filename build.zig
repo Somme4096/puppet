@@ -14,11 +14,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    const toml_dep = b.dependency("toml", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const toml_mod = toml_dep.module("toml");
+
     const core_mod = b.addModule("core", .{
         .root_source_file = b.path("src/core/mod.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "prop", .module = prop_mod },
+            .{ .name = "toml", .module = toml_mod },
         },
     });
 
@@ -29,6 +36,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "prop", .module = prop_mod },
             .{ .name = "core", .module = core_mod },
+            .{ .name = "toml", .module = toml_mod },
         },
     });
 

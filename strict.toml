@@ -29,7 +29,7 @@ deny_warnings = true
 
 [files]
 include = ["README.md"]
-exclude = [".git/**", ".zig-cache/**", "zig-out/**", "assets/live2d/**"]
+exclude = [".git/**", ".zig-cache/**", "zig-out/**", "zig-pkg/**", "assets/live2d/**"]
 
 [harvest]
 include_dirs = ["src", "tools"]

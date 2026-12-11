@@ -121,6 +121,7 @@ pub fn isIgnoredPath(path: []const u8) bool {
         if (std.mem.eql(u8, seg, ".git")) return true;
         if (std.mem.eql(u8, seg, ".zig-cache")) return true;
         if (std.mem.eql(u8, seg, "zig-out")) return true;
+        if (std.mem.eql(u8, seg, "zig-pkg")) return true;
         if (std.mem.eql(u8, seg, "node_modules")) return true;
     }
     return false;
