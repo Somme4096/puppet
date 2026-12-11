@@ -9,12 +9,12 @@
 
 ## Architecture
 
-- `PuppetRuntime` unifies `AppSettings`, `AcpAvatarMapper`, `CadenceGenerator`, `MagicLive2dDriver`, `Live2dAvatar`, `VrmAvatar`, and `FramePacer`.
+- `PuppetRuntime` unifies `AppSettings`, `AcpEngine`, `CadenceGenerator`, `MagicLive2dDriver`, `Live2dAvatar`, `VrmAvatar`, and `FramePacer`.
 - `Live2dAvatar` evaluates emotions, eye tracking, spring physics, and `.model3.json`/`.motion3.json`/`.exp3.json` assets, loading the `Hiyori` sample model, `PNG` textures, and `CubismCore` optionally at runtime via `std.DynLib`.
 - `VrmAvatar` parses `VRM` 0.0 and 1.0 `.glb` files, blends expressions, runs `VRMC_springBone` Verlet physics, and computes camera projection and ray-sphere hit-testing.
 - `DesktopApp` renders a transparent, borderless, always-on-top `SDL3` window with click-through hit-testing, frameless edge resize, and adaptive `FramePacer` throttling (60, 20, or 0 FPS).
 - `ConfigServer` in `src/web/` serves a local `HTTP` configuration API on loopback.
-- `ClientTransport` and `ObserverProxy` support direct `ACP` v1 and v2 stdio sessions plus transparent `NDJSON` proxy observation.
+- `AcpEngine`, `AcpInbox`, and `AcpRunner` consolidate `ACP` v1 and v2 `NDJSON` framing, avatar state mapping, read-only permission auto-approval, and managed subprocess sessions.
 
 ## Usage
 

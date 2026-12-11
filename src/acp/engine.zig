@@ -1,0 +1,731 @@
+const std = @import("std");
+const prop = @import("prop");
+const core = @import("../core/mod.zig");
+const protocol = @import("protocol.zig");
+
+pub const IngestOutput = struct {
+    emotion: core.avatar.Emotion,
+    activity: core.avatar.ActivityState,
+    speech_delta: []const u8 = "",
+    speech_active: bool = false,
+    wake_active: bool = false,
+    is_idle: bool = false,
+    in_replay: bool = false,
+};
+
+pub const AcpEngine = struct {
+    emotion: core.avatar.Emotion = .neutral,
+    activity: core.avatar.ActivityState = .idle,
+    in_replay: bool = false,
+    active_tools: u32 = 0,
+    pending_permissions: u32 = 0,
+    compacting: bool = false,
+    speech_active: bool = false,
+    auto_approve_readonly: bool = false,
+    negotiated_protocol: u16 = protocol.protocol_v2,
+    processed_frames: u64 = 0,
+    pending_replies: std.ArrayList([]u8) = .empty,
+
+    pub fn deinit(self: *AcpEngine, gpa: std.mem.Allocator) void {
+        self.clearReplies(gpa);
+        self.pending_replies.deinit(gpa);
+    }
+
+    pub fn clearReplies(self: *AcpEngine, gpa: std.mem.Allocator) void {
+        for (self.pending_replies.items) |reply| {
+            gpa.free(reply);
+        }
+        self.pending_replies.clearRetainingCapacity();
+    }
+
+    pub fn reset(self: *AcpEngine, gpa: std.mem.Allocator) void {
+        const keep_auto = self.auto_approve_readonly;
+        self.clearReplies(gpa);
+        var replies = self.pending_replies;
+        replies.clearRetainingCapacity();
+        self.* = .{
+            .auto_approve_readonly = keep_auto,
+            .pending_replies = replies,
+        };
+    }
+
+    pub fn takeNextReply(self: *AcpEngine) ?[]u8 {
+        if (self.pending_replies.items.len == 0) return null;
+        return self.pending_replies.orderedRemove(0);
+    }
+
+    pub fn beginReplay(self: *AcpEngine) void {
+        self.in_replay = true;
+        self.speech_active = false;
+    }
+
+    pub fn snapshot(self: *const AcpEngine) IngestOutput {
+        return .{
+            .emotion = self.emotion,
+            .activity = self.activity,
+            .speech_active = self.speech_active,
+            .wake_active = self.activity != .idle,
+            .is_idle = self.activity == .idle,
+            .in_replay = self.in_replay,
+        };
+    }
+
+    pub fn ingestLine(self: *AcpEngine, gpa: std.mem.Allocator, raw_line: []const u8) !IngestOutput {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0) return self.snapshot();
+
+        var parsed = try protocol.parseFrame(gpa, line);
+        defer parsed.deinit();
+        self.processed_frames +|= 1;
+
+        return switch (parsed.frame) {
+            .notification => |note| blk: {
+                const method = protocol.Method.fromString(note.method);
+                if (method == .session_update) {
+                    if (note.params) |p| {
+                        const su = try protocol.UpdateSessionNotification.parse(p);
+                        break :blk self.onSessionUpdate(su.update);
+                    }
+                }
+                break :blk self.onClientMethod(method);
+            },
+            .request => |req| blk: {
+                const method = protocol.Method.fromString(req.method);
+                if (method == .session_request_permission or method == .elicitation_create) {
+                    break :blk try self.onAgentRequest(gpa, req.id, method, req.params);
+                }
+                if (method == .initialize or method == .proxy_initialize) {
+                    if (req.params) |p| {
+                        if (protocol.InitializeRequest.parse(p)) |ir| {
+                            self.negotiated_protocol = ir.protocol_version;
+                        } else |_| {}
+                    }
+                }
+                break :blk self.onClientMethod(method);
+            },
+            .response => |resp| blk: {
+                if (protocol.InitializeResponse.parse(resp.result)) |ir| {
+                    self.negotiated_protocol = ir.protocol_version;
+                    break :blk self.snapshot();
+                } else |_| {}
+                if (protocol.PromptResponse.parse(resp.result)) |pr| {
+                    if (pr.stop_reason != null) {
+                        break :blk self.onPromptResponse(pr);
+                    }
+                } else |_| {}
+                break :blk self.snapshot();
+            },
+            .error_response => self.snapshot(),
+        };
+    }
+
+    pub fn onSessionUpdate(self: *AcpEngine, update: protocol.SessionUpdate) IngestOutput {
+        var speech_delta: []const u8 = "";
+        var wake_active = false;
+
+        switch (update) {
+            .agent_message_text => |maybe_text| {
+                self.activity = .talking;
+                if (self.emotion == .think) self.emotion = .neutral;
+                if (!self.in_replay) {
+                    if (maybe_text) |t| {
+                        speech_delta = t;
+                        self.speech_active = t.len > 0;
+                    }
+                    wake_active = true;
+                }
+            },
+            .agent_thought => {
+                self.activity = .thinking;
+                self.emotion = .think;
+                self.speech_active = false;
+                wake_active = !self.in_replay;
+            },
+            .user_message => {
+                self.activity = .thinking;
+                self.emotion = .curious;
+                self.speech_active = false;
+                wake_active = !self.in_replay;
+            },
+            .tool_call => |tc| {
+                if (tc.is_new) self.active_tools +|= 1;
+                self.applyToolUpdate(tc);
+                wake_active = !self.in_replay;
+            },
+            .working_chunk => {
+                self.activity = .working;
+                self.speech_active = false;
+                wake_active = !self.in_replay;
+            },
+            .terminal_update => |term| {
+                if (term.exited) {
+                    if (term.exit_code) |code| {
+                        if (code != 0) {
+                            self.emotion = .awkward;
+                            self.activity = .alert;
+                        }
+                    }
+                } else {
+                    self.activity = .working;
+                }
+                wake_active = !self.in_replay;
+            },
+            .state_update => |st| {
+                self.applyStateUpdate(st, &wake_active);
+            },
+            .planning => {
+                self.activity = .thinking;
+                self.emotion = .think;
+                wake_active = !self.in_replay;
+            },
+            .metadata_noop => {},
+            .notice => |severity| {
+                switch (severity) {
+                    .error_severity => {
+                        self.activity = .alert;
+                        self.emotion = .surprised;
+                    },
+                    .warning => {
+                        self.activity = .notice;
+                        self.emotion = .awkward;
+                    },
+                    .info, .other => {
+                        self.activity = .notice;
+                        self.emotion = .curious;
+                    },
+                }
+                wake_active = true;
+            },
+            .compaction_update => |maybe_status| {
+                if (maybe_status) |st| {
+                    switch (st) {
+                        .in_progress => {
+                            self.compacting = true;
+                            self.activity = .working;
+                            self.emotion = .think;
+                        },
+                        .completed => {
+                            self.compacting = false;
+                            self.emotion = .happy;
+                        },
+                        .failed => {
+                            self.compacting = false;
+                            self.activity = .alert;
+                            self.emotion = .awkward;
+                        },
+                        .cancelled, .other => {
+                            self.compacting = false;
+                        },
+                    }
+                }
+                wake_active = !self.in_replay;
+            },
+            .replay_complete => {
+                self.in_replay = false;
+                wake_active = true;
+            },
+            .subagent_update => |maybe_state| {
+                self.activity = .working;
+                self.emotion = .curious;
+                if (maybe_state) |st| {
+                    self.applyStateUpdate(st, &wake_active);
+                } else {
+                    wake_active = !self.in_replay;
+                }
+            },
+            .other => {
+                wake_active = !self.in_replay;
+            },
+        }
+
+        return .{
+            .emotion = self.emotion,
+            .activity = self.activity,
+            .speech_delta = speech_delta,
+            .speech_active = self.speech_active,
+            .wake_active = wake_active,
+            .is_idle = self.activity == .idle,
+            .in_replay = self.in_replay,
+        };
+    }
+
+    pub fn onAgentRequest(
+        self: *AcpEngine,
+        gpa: std.mem.Allocator,
+        id: protocol.RequestId,
+        method: protocol.Method,
+        params: ?std.json.Value,
+    ) !IngestOutput {
+        var wake_active = false;
+        switch (method) {
+            .session_request_permission => {
+                self.speech_active = false;
+                var auto_approved = false;
+                if (self.auto_approve_readonly) {
+                    if (params) |p| {
+                        if (protocol.RequestPermissionInfo.parse(p)) |info| {
+                            if (info.isReadOnlyApprovable()) {
+                                const reply = try protocol.buildPermissionAllowNdjsonAlloc(
+                                    gpa,
+                                    id,
+                                    info.allow_option_id.?,
+                                );
+                                errdefer gpa.free(reply);
+                                try self.pending_replies.append(gpa, reply);
+                                self.activity = .working;
+                                self.emotion = .curious;
+                                auto_approved = true;
+                            }
+                        } else |_| {}
+                    }
+                }
+                if (!auto_approved) {
+                    self.pending_permissions +|= 1;
+                    self.activity = .alert;
+                    self.emotion = .question;
+                }
+                wake_active = true;
+            },
+            .elicitation_create => {
+                self.activity = .alert;
+                self.emotion = .curious;
+                self.speech_active = false;
+                wake_active = true;
+            },
+            else => {},
+        }
+        var out = self.snapshot();
+        out.wake_active = wake_active or out.wake_active;
+        return out;
+    }
+
+    pub fn onClientMethod(self: *AcpEngine, method: protocol.Method) IngestOutput {
+        var wake_active = false;
+        switch (method) {
+            .session_prompt => {
+                self.activity = .thinking;
+                self.emotion = .curious;
+                self.speech_active = false;
+                wake_active = true;
+            },
+            .session_cancel => {
+                self.activity = .idle;
+                self.emotion = .neutral;
+                self.speech_active = false;
+                self.active_tools = 0;
+                self.pending_permissions = 0;
+            },
+            .session_resume => {
+                self.beginReplay();
+                wake_active = true;
+            },
+            .initialize, .proxy_initialize => {
+                wake_active = true;
+            },
+            else => {},
+        }
+        var out = self.snapshot();
+        out.wake_active = wake_active or out.wake_active;
+        return out;
+    }
+
+    pub fn onPromptResponse(self: *AcpEngine, resp: protocol.PromptResponse) IngestOutput {
+        if (resp.stop_reason) |sr| {
+            self.activity = .idle;
+            self.speech_active = false;
+            self.emotion = emotionForStopReason(sr);
+        }
+        return self.snapshot();
+    }
+
+    pub fn onPermissionResolved(self: *AcpEngine, approved: bool) IngestOutput {
+        if (self.pending_permissions > 0) self.pending_permissions -= 1;
+        if (self.pending_permissions == 0) {
+            self.activity = if (approved or self.active_tools > 0) .working else .thinking;
+            self.emotion = if (approved) .happy else .awkward;
+        }
+        return self.snapshot();
+    }
+
+    fn applyToolUpdate(self: *AcpEngine, tc: protocol.ToolCallPayload) void {
+        self.speech_active = false;
+        const status = tc.status orelse .in_progress;
+        switch (status) {
+            .pending, .in_progress, .paused, .other => {
+                self.activity = .working;
+                self.emotion = if (tc.kind == .think) .think else .curious;
+            },
+            .completed, .cancelled => {
+                if (self.active_tools > 0) self.active_tools -= 1;
+                self.activity = if (self.active_tools > 0) .working else .thinking;
+                self.emotion = if (status == .completed) .happy else .neutral;
+            },
+            .failed => {
+                if (self.active_tools > 0) self.active_tools -= 1;
+                self.activity = .alert;
+                self.emotion = .awkward;
+            },
+        }
+    }
+
+    fn applyStateUpdate(self: *AcpEngine, st: protocol.StateUpdatePayload, wake_active: *bool) void {
+        switch (st.state) {
+            .running => {
+                self.activity = .working;
+                if (self.emotion == .neutral) self.emotion = .curious;
+                wake_active.* = !self.in_replay;
+            },
+            .requires_action => {
+                self.activity = .alert;
+                self.emotion = .question;
+                self.speech_active = false;
+                wake_active.* = true;
+            },
+            .idle => {
+                self.activity = .idle;
+                self.speech_active = false;
+                self.active_tools = 0;
+                self.pending_permissions = 0;
+                self.emotion = if (st.stop_reason) |sr| emotionForStopReason(sr) else .neutral;
+                wake_active.* = false;
+            },
+            .unknown, .other => {
+                self.activity = .thinking;
+                self.emotion = .question;
+                wake_active.* = !self.in_replay;
+            },
+        }
+    }
+};
+
+fn emotionForStopReason(sr: protocol.StopReason) core.avatar.Emotion {
+    return switch (sr) {
+        .end_turn => .happy,
+        .refusal => .awkward,
+        .error_reason => .sad,
+        .max_tokens, .max_turn_requests => .surprised,
+        .cancelled, .other => .neutral,
+    };
+}
+
+pub const AcpInbox = struct {
+    mutex: std.Io.Mutex = .init,
+    lines: std.ArrayList([]u8) = .empty,
+    max_queued: usize = 256,
+
+    pub fn deinit(self: *AcpInbox, gpa: std.mem.Allocator) void {
+        for (self.lines.items) |line| {
+            gpa.free(line);
+        }
+        self.lines.deinit(gpa);
+    }
+
+    pub fn clear(self: *AcpInbox, gpa: std.mem.Allocator, io: std.Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.lines.items) |line| {
+            gpa.free(line);
+        }
+        self.lines.clearRetainingCapacity();
+    }
+
+    pub fn push(
+        self: *AcpInbox,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        raw_line: []const u8,
+    ) !void {
+        const line = std.mem.trim(u8, raw_line, " \t\r\n");
+        if (line.len == 0) return;
+        const copy = try gpa.dupe(u8, line);
+        errdefer gpa.free(copy);
+
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.max_queued > 0 and self.lines.items.len >= self.max_queued) {
+            gpa.free(self.lines.orderedRemove(0));
+        }
+        try self.lines.append(gpa, copy);
+    }
+
+    pub fn pushChunk(
+        self: *AcpInbox,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        payload: []const u8,
+    ) !usize {
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, payload, '\n');
+        while (it.next()) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r");
+            if (trimmed.len == 0) continue;
+            try self.push(gpa, io, trimmed);
+            count += 1;
+        }
+        return count;
+    }
+
+    pub fn drain(
+        self: *AcpInbox,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        out: *std.ArrayList([]u8),
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.lines.items.len == 0) return;
+        try out.appendSlice(gpa, self.lines.items);
+        self.lines.clearRetainingCapacity();
+    }
+};
+
+const ReaderWorkerCtx = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    stdout: std.Io.File,
+    inbox: *AcpInbox,
+};
+
+fn readerWorkerMain(ctx: *ReaderWorkerCtx) void {
+    var buf: [65536]u8 = undefined;
+    var fr = ctx.stdout.readerStreaming(ctx.io, &buf);
+    const reader = &fr.interface;
+    while (reader.takeDelimiter('\n') catch null) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len > 0) {
+            ctx.inbox.push(ctx.gpa, ctx.io, line) catch break;
+        }
+    }
+}
+
+pub const AcpRunner = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    inbox: *AcpInbox,
+    child: ?std.process.Child = null,
+    reader_ctx: ?*ReaderWorkerCtx = null,
+    reader_thread: ?std.Thread = null,
+    active_cmd_buf: [core.settings.path_capacity]u8 = @splat(0),
+    active_cmd_len: usize = 0,
+    active_cwd_buf: [core.settings.path_capacity]u8 = @splat(0),
+    active_cwd_len: usize = 0,
+    active_protocol: core.settings.AcpProtocolPreference = .auto,
+    next_id: i64 = 1,
+
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, inbox: *AcpInbox) AcpRunner {
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .inbox = inbox,
+        };
+    }
+
+    pub fn deinit(self: *AcpRunner) void {
+        self.stop();
+    }
+
+    pub fn isRunning(self: *const AcpRunner) bool {
+        return self.child != null;
+    }
+
+    pub fn activeCommand(self: *const AcpRunner) []const u8 {
+        return self.active_cmd_buf[0..@min(self.active_cmd_len, self.active_cmd_buf.len)];
+    }
+
+    fn activeCwd(self: *const AcpRunner) []const u8 {
+        return self.active_cwd_buf[0..@min(self.active_cwd_len, self.active_cwd_buf.len)];
+    }
+
+    pub fn stop(self: *AcpRunner) void {
+        if (self.child) |*c| {
+            if (c.stdin) |stdin_file| {
+                stdin_file.close(self.io);
+                c.stdin = null;
+            }
+            c.kill(self.io);
+            self.child = null;
+        }
+        if (self.reader_thread) |t| {
+            t.join();
+            self.reader_thread = null;
+        }
+        if (self.reader_ctx) |ctx_ptr| {
+            self.gpa.destroy(ctx_ptr);
+            self.reader_ctx = null;
+        }
+        self.active_cmd_len = 0;
+        self.active_cwd_len = 0;
+    }
+
+    pub fn sendNdjsonBytes(self: *AcpRunner, bytes: []const u8) !void {
+        const c = if (self.child) |*ptr| ptr else return error.NotRunning;
+        const stdin_file = c.stdin orelse return error.StdinClosed;
+        var buf: [4096]u8 = undefined;
+        var fw = stdin_file.writerStreaming(self.io, &buf);
+        try fw.interface.writeAll(bytes);
+        try fw.interface.flush();
+    }
+
+    pub fn flushEngineReplies(self: *AcpRunner, engine: *AcpEngine) void {
+        while (engine.takeNextReply()) |reply| {
+            defer self.gpa.free(reply);
+            self.sendNdjsonBytes(reply) catch {};
+        }
+    }
+
+    pub fn syncSettings(
+        self: *AcpRunner,
+        cfg: *const core.settings.AcpSettings,
+        client_name: []const u8,
+        client_version: []const u8,
+    ) void {
+        const desired_cmd = if (cfg.enabled) std.mem.trim(u8, cfg.command(), " \t\r\n") else "";
+        const desired_cwd = std.mem.trim(u8, cfg.cwd(), " \t\r\n");
+
+        if (desired_cmd.len == 0) {
+            if (self.child != null) self.stop();
+            return;
+        }
+
+        if (self.child != null and
+            std.mem.eql(u8, self.activeCommand(), desired_cmd) and
+            std.mem.eql(u8, self.activeCwd(), desired_cwd) and
+            self.active_protocol == cfg.protocol)
+        {
+            return;
+        }
+
+        self.stop();
+
+        const argv = [_][]const u8{ "/bin/sh", "-c", desired_cmd };
+        const spawned = std.process.spawn(self.io, .{
+            .argv = &argv,
+            .cwd = if (desired_cwd.len > 0) .{ .path = desired_cwd } else .inherit,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+        }) catch return;
+
+        self.child = spawned;
+        const cmd_len = @min(desired_cmd.len, self.active_cmd_buf.len);
+        if (cmd_len > 0) @memcpy(self.active_cmd_buf[0..cmd_len], desired_cmd[0..cmd_len]);
+        self.active_cmd_len = cmd_len;
+
+        const cwd_len = @min(desired_cwd.len, self.active_cwd_buf.len);
+        if (cwd_len > 0) @memcpy(self.active_cwd_buf[0..cwd_len], desired_cwd[0..cwd_len]);
+        self.active_cwd_len = cwd_len;
+        self.active_protocol = cfg.protocol;
+
+        if (self.child.?.stdout) |child_out| {
+            if (self.gpa.create(ReaderWorkerCtx)) |ctx_ptr| {
+                ctx_ptr.* = .{
+                    .gpa = self.gpa,
+                    .io = self.io,
+                    .stdout = child_out,
+                    .inbox = self.inbox,
+                };
+                if (std.Thread.spawn(.{}, readerWorkerMain, .{ctx_ptr})) |th| {
+                    self.reader_ctx = ctx_ptr;
+                    self.reader_thread = th;
+                } else |_| {
+                    self.gpa.destroy(ctx_ptr);
+                }
+            } else |_| {}
+        }
+
+        const init_ver: u16 = switch (cfg.protocol) {
+            .v1 => protocol.protocol_v1,
+            .auto, .v2 => protocol.protocol_v2,
+        };
+        const req_id = self.next_id;
+        self.next_id += 1;
+        if (protocol.buildInitializeNdjsonAlloc(self.gpa, req_id, init_ver, client_name, client_version)) |init_bytes| {
+            defer self.gpa.free(init_bytes);
+            self.sendNdjsonBytes(init_bytes) catch {};
+        } else |_| {}
+    }
+};
+
+pub const Engine = AcpEngine;
+pub const Inbox = AcpInbox;
+pub const Runner = AcpRunner;
+
+test "AcpEngine maps ACP v1/v2 lines, speech deltas, stop reasons, and read-only permission auto-approval" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            var engine: AcpEngine = .{
+                .auto_approve_readonly = smith.value(bool),
+            };
+            defer engine.deinit(gpa);
+
+            const prompt_line =
+                \\{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s1"}}
+            ;
+            const out_prompt = try engine.ingestLine(gpa, prompt_line);
+            try std.testing.expectEqual(core.avatar.ActivityState.thinking, out_prompt.activity);
+            try std.testing.expect(out_prompt.wake_active);
+
+            const chunk_line = if (smith.value(bool))
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hello\"}}}}"
+            else
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message\",\"messageId\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"world\"}]}}}";
+            const out_talk = try engine.ingestLine(gpa, chunk_line);
+            try std.testing.expectEqual(core.avatar.ActivityState.talking, out_talk.activity);
+            try std.testing.expect(out_talk.speech_delta.len > 0);
+
+            const perm_line =
+                \\{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","kind":"read"},"options":[{"optionId":"allow_1","kind":"allow_once"}]}}
+            ;
+            const out_perm = try engine.ingestLine(gpa, perm_line);
+            if (engine.auto_approve_readonly) {
+                try std.testing.expectEqual(core.avatar.ActivityState.working, out_perm.activity);
+                const reply = engine.takeNextReply() orelse return error.TestUnexpectedResult;
+                defer gpa.free(reply);
+                try std.testing.expect(std.mem.indexOf(u8, reply, "\"allow_1\"") != null);
+            } else {
+                try std.testing.expectEqual(core.avatar.ActivityState.alert, out_perm.activity);
+                try std.testing.expectEqual(core.avatar.Emotion.question, out_perm.emotion);
+                try std.testing.expect(engine.takeNextReply() == null);
+            }
+
+            const stop_line =
+                \\{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}
+            ;
+            const out_stop = try engine.ingestLine(gpa, stop_line);
+            try std.testing.expectEqual(core.avatar.ActivityState.idle, out_stop.activity);
+            try std.testing.expectEqual(core.avatar.Emotion.happy, out_stop.emotion);
+            try std.testing.expectEqual(@as(u64, 4), engine.processed_frames);
+        }
+    }.property, .{});
+}
+
+test "AcpInbox enforces bounded FIFO queue across single lines and multiline chunks" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            const cap: u8 = smith.valueRangeAtMost(u8, 2, 8);
+            var inbox: AcpInbox = .{ .max_queued = cap };
+            defer inbox.deinit(gpa);
+
+            const pushed = try inbox.pushChunk(gpa, io, "  \nfirst\r\nsecond\n\n");
+            try std.testing.expectEqual(@as(usize, 2), pushed);
+
+            const extra: u8 = smith.valueRangeAtMost(u8, 1, 12);
+            var buf: [32]u8 = undefined;
+            for (0..extra) |idx| {
+                const msg = try std.fmt.bufPrint(&buf, "item-{d}", .{idx});
+                try inbox.push(gpa, io, msg);
+            }
+
+            var drained: std.ArrayList([]u8) = .empty;
+            defer {
+                for (drained.items) |l| gpa.free(l);
+                drained.deinit(gpa);
+            }
+            try inbox.drain(gpa, io, &drained);
+            try std.testing.expectEqual(@as(usize, @min(@as(usize, cap), 2 + @as(usize, extra))), drained.items.len);
+        }
+    }.property, .{});
+}

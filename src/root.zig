@@ -133,7 +133,7 @@ pub const RuntimeSnapshot = struct {
 pub const PuppetRuntime = struct {
     gpa: std.mem.Allocator,
     settings: core.settings.AppSettings,
-    acp_proxy: acp.transport.ObserverProxy = .{},
+    acp_engine: acp.AcpEngine = .{},
     cadence: lipsync.cadence.CadenceGenerator,
     magic: motion.live2d_driver.MagicLive2dDriver,
     live2d_avatar: live2d.Live2dAvatar,
@@ -168,6 +168,9 @@ pub const PuppetRuntime = struct {
         return .{
             .gpa = gpa,
             .settings = settings,
+            .acp_engine = .{
+                .auto_approve_readonly = settings.acp.auto_approve_readonly,
+            },
             .cadence = lipsync.cadence.CadenceGenerator.fromMotionSettings(settings.motion),
             .magic = drv,
             .live2d_avatar = l2d,
@@ -183,17 +186,23 @@ pub const PuppetRuntime = struct {
     pub fn deinit(self: *PuppetRuntime) void {
         self.vrm_avatar.deinit();
         self.live2d_avatar.deinit();
-        self.acp_proxy.deinit(self.gpa);
+        self.acp_engine.deinit(self.gpa);
     }
 
     pub fn setPreviewEmotion(self: *PuppetRuntime, emotion: core.avatar.Emotion) void {
-        self.acp_proxy.avatar_mapper.emotion = emotion;
+        self.acp_engine.emotion = emotion;
+    }
+
+    pub fn resetAcpState(self: *PuppetRuntime) void {
+        self.acp_engine.reset(self.gpa);
+        self.acp_engine.auto_approve_readonly = self.settings.acp.auto_approve_readonly;
     }
 
     pub fn applySettings(self: *PuppetRuntime, next: core.settings.AppSettings) void {
         var clean = next;
         clean.sanitize();
         self.settings = clean;
+        self.acp_engine.auto_approve_readonly = clean.acp.auto_approve_readonly;
         self.live2d_avatar.applySettings(&clean);
         self.magic.switchProfile(clean.motion.magic_profile);
         self.magic.playing = clean.motion.magic_enabled;
@@ -327,42 +336,8 @@ pub const PuppetRuntime = struct {
         self: *PuppetRuntime,
         raw_line: []const u8,
         now_ms: u64,
-    ) !acp.mapper.MapperOutput {
-        const line = std.mem.trim(u8, raw_line, " \t\r\n");
-        if (line.len == 0) return self.acp_proxy.avatar_mapper.snapshot();
-
-        var parsed = try acp.jsonrpc.parseFrame(self.gpa, line);
-        defer parsed.deinit();
-
-        const out = switch (parsed.frame) {
-            .notification => |note| blk: {
-                const method = acp.protocol.Method.fromString(note.method);
-                if (method == .session_update) {
-                    if (note.params) |p| {
-                        const su = try acp.protocol.UpdateSessionNotification.parse(p);
-                        break :blk self.acp_proxy.avatar_mapper.onSessionUpdate(su.update);
-                    }
-                }
-                break :blk self.acp_proxy.avatar_mapper.onClientRequest(method);
-            },
-            .request => |req| blk: {
-                const method = acp.protocol.Method.fromString(req.method);
-                if (method == .session_request_permission or method == .elicitation_create) {
-                    break :blk self.acp_proxy.avatar_mapper.onAgentRequest(method, req.params);
-                }
-                break :blk self.acp_proxy.avatar_mapper.onClientRequest(method);
-            },
-            .response => |resp| blk: {
-                if (acp.protocol.PromptResponse.parse(resp.result)) |pr| {
-                    if (pr.stop_reason != null) {
-                        break :blk self.acp_proxy.avatar_mapper.onPromptResponse(pr);
-                    }
-                } else |_| {}
-                break :blk self.acp_proxy.avatar_mapper.snapshot();
-            },
-            .error_response => self.acp_proxy.avatar_mapper.snapshot(),
-        };
-
+    ) !acp.IngestOutput {
+        const out = try self.acp_engine.ingestLine(self.gpa, raw_line);
         if (out.speech_delta.len > 0) {
             self.cadence.pushText(out.speech_delta);
         }
@@ -387,9 +362,9 @@ pub const PuppetRuntime = struct {
         else
             core.avatar.VowelWeights{};
         const speaking = self.settings.motion.lipsync_enabled and
-            (self.cadence.isSpeaking() or self.acp_proxy.avatar_mapper.speech_active);
+            (self.cadence.isSpeaking() or self.acp_engine.speech_active);
 
-        const mapper_snap = self.acp_proxy.avatar_mapper.snapshot();
+        const mapper_snap = self.acp_engine.snapshot();
         const frame_in: core.avatar.AvatarFrameInput = .{
             .dt = dt,
             .emotion = mapper_snap.emotion,

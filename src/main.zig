@@ -65,14 +65,6 @@ pub const CliOptions = struct {
                 i += 1;
                 if (i >= args.len) return error.MissingFlagValue;
                 opts.sdl_path = args[i];
-            } else if (std.mem.eql(u8, arg, "proxy")) {
-                opts.mode = .proxy;
-                if (i + 1 < args.len and std.mem.eql(u8, args[i + 1], "--")) {
-                    i += 1;
-                }
-                if (i + 1 >= args.len) return error.MissingProxyCommand;
-                opts.proxy_argv = args[i + 1 ..];
-                return opts;
             } else {
                 return error.UnknownArgument;
             }
@@ -98,7 +90,7 @@ pub fn main(init: std.process.Init) !void {
         .help => try printUsage(io),
         .check_sdl3 => try runCheckSdl3(io, opts.sdl_path),
         .headless_acp => try runHeadlessAcp(gpa, io, init.environ_map, opts),
-        .proxy => try runProxy(gpa, io, opts),
+        .proxy => return error.UnknownArgument,
         .desktop => try runDesktop(gpa, io, init.environ_map, opts),
     }
 }
@@ -289,102 +281,6 @@ fn runHeadlessAcp(
     }
 }
 
-const ProxyRelayCtx = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    proxy: *puppet.acp.transport.ObserverProxy,
-    mutex: *std.Io.Mutex,
-    src: std.Io.File,
-    dst: std.Io.File,
-    from_client: bool,
-};
-
-fn proxyRelayWorker(ctx: *ProxyRelayCtx) void {
-    var chunk_buf: [4096]u8 = undefined;
-    var dst_buf: [4096]u8 = undefined;
-    var dst_w = ctx.dst.writerStreaming(ctx.io, &dst_buf);
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(ctx.gpa);
-
-    while (true) {
-        var vecs = [_][]u8{&chunk_buf};
-        const n = ctx.src.readStreaming(ctx.io, &vecs) catch break;
-        if (n == 0) break;
-        const slice = chunk_buf[0..n];
-
-        dst_w.interface.writeAll(slice) catch break;
-        dst_w.interface.flush() catch break;
-
-        ctx.mutex.lockUncancelable(ctx.io);
-        scratch.clearRetainingCapacity();
-        if (ctx.from_client) {
-            ctx.proxy.feedClientChunk(ctx.gpa, slice, &scratch, null) catch {};
-        } else {
-            ctx.proxy.feedAgentChunk(ctx.gpa, slice, &scratch, null) catch {};
-        }
-        ctx.mutex.unlock(ctx.io);
-    }
-    if (ctx.from_client) {
-        ctx.dst.close(ctx.io);
-    }
-}
-
-fn runProxy(gpa: std.mem.Allocator, io: std.Io, opts: CliOptions) !void {
-    var transport = try puppet.acp.transport.ClientTransport.spawn(io, opts.proxy_argv, null);
-    var proxy: puppet.acp.transport.ObserverProxy = .{};
-    defer proxy.deinit(gpa);
-    var mutex: std.Io.Mutex = .init;
-
-    const child_stdin = transport.child.stdin orelse return error.StdinClosed;
-    const child_stdout = transport.child.stdout orelse return error.StdoutClosed;
-
-    var up_ctx: ProxyRelayCtx = .{
-        .gpa = gpa,
-        .io = io,
-        .proxy = &proxy,
-        .mutex = &mutex,
-        .src = std.Io.File.stdin(),
-        .dst = child_stdin,
-        .from_client = true,
-    };
-    var down_ctx: ProxyRelayCtx = .{
-        .gpa = gpa,
-        .io = io,
-        .proxy = &proxy,
-        .mutex = &mutex,
-        .src = child_stdout,
-        .dst = std.Io.File.stdout(),
-        .from_client = false,
-    };
-
-    const t_up = try std.Thread.spawn(.{}, proxyRelayWorker, .{&up_ctx});
-    const t_down = try std.Thread.spawn(.{}, proxyRelayWorker, .{&down_ctx});
-    t_up.join();
-    transport.child.stdin = null;
-    t_down.join();
-
-    _ = try transport.child.wait(io);
-}
-
-const DesktopAcpReaderCtx = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    stdout: std.Io.File,
-    inbox: *puppet.acp.transport.AcpLineInbox,
-};
-
-fn desktopAcpReaderWorker(ctx: *DesktopAcpReaderCtx) void {
-    var buf: [65536]u8 = undefined;
-    var fr = ctx.stdout.readerStreaming(ctx.io, &buf);
-    const reader = &fr.interface;
-    while (reader.takeDelimiter('\n') catch null) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len > 0) {
-            ctx.inbox.push(ctx.gpa, ctx.io, line) catch break;
-        }
-    }
-}
-
 fn runDesktop(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -414,8 +310,8 @@ fn runDesktop(
     config_bridge.updateStatus(io, .{
         .fps = @floatFromInt(rt.settings.performance.active_fps),
         .target_fps = rt.settings.performance.active_fps,
-        .emotion = rt.acp_proxy.avatar_mapper.emotion,
-        .activity = rt.acp_proxy.avatar_mapper.activity,
+        .emotion = rt.acp_engine.emotion,
+        .activity = rt.acp_engine.activity,
         .model_kind = rt.settings.model.kind,
         .model_path = rt.settings.model.modelPath(),
         .load_outcome = @tagName(load_outcome),
@@ -427,35 +323,11 @@ fn runDesktop(
     });
     defer config_server.deinit();
 
-    var acp_inbox: puppet.acp.transport.AcpLineInbox = .{};
+    var acp_inbox: puppet.acp.AcpInbox = .{};
     defer acp_inbox.deinit(gpa);
-    var acp_child: ?puppet.acp.transport.ClientTransport = null;
-    var acp_reader_ctx: DesktopAcpReaderCtx = undefined;
-    var acp_reader_thread: ?std.Thread = null;
-    defer {
-        if (acp_child) |*c| c.kill();
-        if (acp_reader_thread) |t| t.join();
-    }
-
-    const acp_cmd = rt.settings.acp.command();
-    if (acp_cmd.len > 0) {
-        const argv = [_][]const u8{ "/bin/sh", "-c", acp_cmd };
-        const acp_cwd = rt.settings.acp.cwd();
-        if (puppet.acp.transport.ClientTransport.spawn(io, &argv, if (acp_cwd.len > 0) acp_cwd else null)) |spawned| {
-            var tr = spawned;
-            _ = tr.sendInitialize(gpa, puppet.acp.protocol.protocol_v2, "puppet", puppet.version) catch {};
-            acp_child = tr;
-            if (acp_child.?.child.stdout) |child_out| {
-                acp_reader_ctx = .{
-                    .gpa = gpa,
-                    .io = io,
-                    .stdout = child_out,
-                    .inbox = &acp_inbox,
-                };
-                acp_reader_thread = std.Thread.spawn(.{}, desktopAcpReaderWorker, .{&acp_reader_ctx}) catch null;
-            }
-        } else |_| {}
-    }
+    var acp_runner = puppet.acp.AcpRunner.init(gpa, io, &acp_inbox);
+    defer acp_runner.deinit();
+    acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
     var drained_lines: std.ArrayList([]u8) = .empty;
     defer {
@@ -476,6 +348,7 @@ fn runDesktop(
         for (drained_lines.items) |line| {
             defer gpa.free(line);
             if (rt.ingestAcpLine(line, now_ticks)) |out| {
+                acp_runner.flushEngineReplies(&rt.acp_engine);
                 app.pacer.setExternalActive(out.wake_active, now_ticks);
                 if (out.wake_active) {
                     app.pacer.markActivity(now_ticks);
@@ -577,18 +450,11 @@ test "CliOptions.parse handles desktop flags, config port, proxy passthrough, an
                     try std.testing.expect(opts.config_port_explicit);
                     try std.testing.expectEqualStrings("hiyori.model3.json", opts.model_path.?);
                 },
-                3 => {
-                    const args = [_][]const u8{ "puppet", "proxy", "--", "agy", "acp" };
-                    const opts = try CliOptions.parse(&args);
-                    try std.testing.expectEqual(Mode.proxy, opts.mode);
-                    try std.testing.expectEqual(@as(usize, 2), opts.proxy_argv.len);
-                    try std.testing.expectEqualStrings("agy", opts.proxy_argv[0]);
-                    try std.testing.expectEqualStrings("acp", opts.proxy_argv[1]);
-                },
-                else => {
+                3, 4 => {
                     const args = [_][]const u8{ "puppet", "--unknown-flag" };
                     try std.testing.expectError(error.UnknownArgument, CliOptions.parse(&args));
                 },
+                else => {},
             }
         }
     }.property, .{});
