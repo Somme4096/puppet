@@ -1,18 +1,21 @@
 const std = @import("std");
 const prop = @import("prop");
 
+pub const store = @import("store.zig");
 pub const server = @import("server.zig");
 
-pub const ConfigBridge = server.ConfigBridge;
+pub const ConfigStore = store.ConfigStore;
 pub const ConfigServer = server.ConfigServer;
 pub const ConfigServerOptions = server.ConfigServerOptions;
-pub const RuntimeStatus = server.RuntimeStatus;
-pub const StatusUpdate = server.StatusUpdate;
+pub const RuntimeStatus = store.RuntimeStatus;
+pub const StatusSnapshot = store.StatusSnapshot;
+pub const PendingActions = store.PendingActions;
 
-test "web module exposes ConfigBridge and ConfigServer cleanly" {
+test "web module exposes ConfigStore and ConfigServer cleanly" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             comptime {
+                std.testing.refAllDecls(store);
                 std.testing.refAllDecls(server);
             }
             const port = smith.value(u16);

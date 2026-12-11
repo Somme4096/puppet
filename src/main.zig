@@ -3,75 +3,9 @@ const std = @import("std");
 const puppet = @import("puppet");
 const prop = @import("prop");
 
-pub const Mode = enum {
-    desktop,
-    proxy,
-    headless_acp,
-    check_sdl3,
-    version,
-    help,
-};
-
-pub const CliOptions = struct {
-    mode: Mode = .desktop,
-    config_port: u16 = 4173,
-    config_port_explicit: bool = false,
-    model_path: ?[]const u8 = null,
-    cubism_lib_path: ?[]const u8 = null,
-    config_path: ?[]const u8 = null,
-    acp_cmd: ?[]const u8 = null,
-    sdl_path: ?[]const u8 = null,
-    proxy_argv: []const []const u8 = &.{},
-
-    pub fn parse(args: []const []const u8) !CliOptions {
-        var opts: CliOptions = .{};
-        var i: usize = 1;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V")) {
-                opts.mode = .version;
-                return opts;
-            }
-            if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-                opts.mode = .help;
-                return opts;
-            }
-            if (std.mem.eql(u8, arg, "--check-sdl3")) {
-                opts.mode = .check_sdl3;
-            } else if (std.mem.eql(u8, arg, "--headless-acp")) {
-                opts.mode = .headless_acp;
-            } else if (std.mem.eql(u8, arg, "--config-port")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.config_port = std.fmt.parseInt(u16, args[i], 10) catch return error.InvalidConfigPort;
-                opts.config_port_explicit = true;
-            } else if (std.mem.eql(u8, arg, "--model")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.model_path = args[i];
-            } else if (std.mem.eql(u8, arg, "--cubism-lib")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.cubism_lib_path = args[i];
-            } else if (std.mem.eql(u8, arg, "--config")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.config_path = args[i];
-            } else if (std.mem.eql(u8, arg, "--acp-cmd")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.acp_cmd = args[i];
-            } else if (std.mem.eql(u8, arg, "--sdl-path")) {
-                i += 1;
-                if (i >= args.len) return error.MissingFlagValue;
-                opts.sdl_path = args[i];
-            } else {
-                return error.UnknownArgument;
-            }
-        }
-        return opts;
-    }
-};
+pub fn validateZeroCliArgs(args: []const []const u8) error{CliNotSupported}!void {
+    if (args.len > 1) return error.CliNotSupported;
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -79,27 +13,16 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
-    const opts = CliOptions.parse(args) catch |err| {
-        try printStderr(io, "puppet error: {s}\n", .{@errorName(err)});
-        try printUsage(io);
+    validateZeroCliArgs(args) catch {
+        try printStderr(
+            io,
+            "puppet takes no command-line arguments. Configure via $XDG_CONFIG_HOME/puppet/config.toml and the WebUI server.\n",
+            .{},
+        );
         std.process.exit(2);
     };
 
-    switch (opts.mode) {
-        .version => try printStdout(io, "puppet {s}\n", .{puppet.version}),
-        .help => try printUsage(io),
-        .check_sdl3 => try runCheckSdl3(io, opts.sdl_path),
-        .headless_acp => try runHeadlessAcp(gpa, io, init.environ_map, opts),
-        .proxy => return error.UnknownArgument,
-        .desktop => try runDesktop(gpa, io, init.environ_map, opts),
-    }
-}
-
-fn printStdout(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
-    var buf: [4096]u8 = undefined;
-    var w: std.Io.File.Writer = .init(.stdout(), io, &buf);
-    try w.interface.print(fmt, args);
-    try w.interface.flush();
+    try runDesktop(gpa, io, init.environ_map);
 }
 
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
@@ -109,225 +32,134 @@ fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
     try w.interface.flush();
 }
 
-fn printUsage(io: std.Io) !void {
-    try printStdout(io,
-        \\Usage: puppet [options]
-        \\       puppet proxy -- <agent-cmd> [args...]
-        \\
-        \\Options:
-        \\  --config-port <n>   Port for the local web configuration server (default 4173)
-        \\  --model <path>      Load a .model3.json (Live2D) or .vrm/.glb (VRM) model
-        \\  --cubism-lib <path> Path to optional Live2DCubismCore shared library
-        \\  --config <path>     Override persisted settings JSON path
-        \\  --acp-cmd <cmd>     Spawn an ACP v1/v2 agent subprocess in client mode
-        \\  --sdl-path <path>   Override SDL3 shared library path
-        \\  --headless-acp      Read ACP v1/v2 NDJSON from stdin and print runtime state JSON
-        \\  --check-sdl3        Verify dynamic SDL 3.4.20 library and symbol resolution
-        \\  -V, --version       Print puppet version
-        \\  -h, --help          Show this help message
-        \\
-    , .{});
-}
-
-fn loadSettings(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    opts: CliOptions,
-) !struct { path: []u8, settings: puppet.core.settings.AppSettings, loaded_from_file: bool } {
-    const cfg_path = if (opts.config_path) |p|
-        try gpa.dupe(u8, p)
-    else
-        try puppet.core.settings.AppSettings.resolveConfigPathAlloc(gpa, environ_map);
-    errdefer gpa.free(cfg_path);
-
-    var loaded_from_file = false;
-    var settings = puppet.core.settings.AppSettings.default();
-    if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1024 * 1024))) |raw| {
-        defer gpa.free(raw);
-        if (puppet.core.settings.AppSettings.fromTomlSlice(gpa, raw, null)) |parsed| {
-            settings = parsed;
-            loaded_from_file = true;
-        } else |_| {}
+fn openUrlInBrowser(io: std.Io, url: []const u8) void {
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{ "open", url },
+        .windows => &.{ "cmd", "/c", "start", "", url },
+        else => &.{ "xdg-open", url },
+    };
+    if (std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    })) |spawned| {
+        var child = spawned;
+        _ = child.wait(io) catch {};
     } else |_| {}
-
-    if (opts.model_path) |m| {
-        settings.model.setModelPath(m);
-        if (std.mem.endsWith(u8, m, ".vrm") or std.mem.endsWith(u8, m, ".glb")) {
-            settings.model.kind = .vrm;
-        } else {
-            settings.model.kind = .live2d;
-        }
-    }
-    if (opts.cubism_lib_path) |cl| {
-        settings.model.setCubismLibPath(cl);
-    }
-    if (opts.acp_cmd) |cmd| {
-        settings.acp.setCommand(cmd);
-        settings.acp.enabled = true;
-    }
-    settings.sanitize();
-    return .{ .path = cfg_path, .settings = settings, .loaded_from_file = loaded_from_file };
 }
 
-fn saveSettings(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    settings: *const puppet.core.settings.AppSettings,
-) !void {
-    if (std.fs.path.dirname(path)) |parent| {
-        if (parent.len > 0) {
-            std.Io.Dir.cwd().createDirPath(io, parent) catch {};
-        }
-    }
-    const encoded = try settings.toTomlAlloc(gpa);
-    defer gpa.free(encoded);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });
-}
-
-fn loadInitialModel(
+fn loadConfiguredModel(
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     rt: *puppet.PuppetRuntime,
-    explicit_model: ?[]const u8,
 ) puppet.LoadOutcome {
     var req_buf: [puppet.core.settings.path_capacity]u8 = undefined;
-    const req: ?[]const u8 = if (explicit_model) |m| blk: {
-        const len = @min(m.len, req_buf.len);
-        @memcpy(req_buf[0..len], m[0..len]);
-        break :blk req_buf[0..len];
-    } else if (rt.settings.model.kind == .live2d and rt.settings.model.modelPath().len > 0) blk: {
-        const cfg_path = rt.settings.model.modelPath();
-        const len = @min(cfg_path.len, req_buf.len);
-        @memcpy(req_buf[0..len], cfg_path[0..len]);
+    const cur = rt.settings.model.modelPath();
+    const req: ?[]const u8 = if (cur.len > 0) blk: {
+        const len = @min(cur.len, req_buf.len);
+        @memcpy(req_buf[0..len], cur[0..len]);
         break :blk req_buf[0..len];
     } else null;
-
-    const outcome = rt.loadModelWithFallback(io, environ_map, req);
-    switch (outcome) {
-        .loaded_requested, .loaded_default_hiyori => {},
-        .fallback_hiyori => {
-            const bad = req orelse "";
-            printStderr(io, "puppet warning: failed to render '{s}', falling back to default Hiyori avatar\n", .{bad}) catch {};
-        },
-        .fallback_procedural => {
-            printStderr(io, "puppet: Live2D sample avatar not found, run 'zig build fetch-live2d' to install Hiyori and CubismCore\n", .{}) catch {};
-        },
-    }
-    return outcome;
+    return rt.loadModelWithFallback(io, environ_map, req);
 }
 
-fn runCheckSdl3(io: std.Io, sdl_path: ?[]const u8) !void {
-    var lib = puppet.desktop.sdl3_abi.Library.openWithPath(sdl_path) catch |err| {
-        try printStderr(io, "sdl3 check failed: {s}\n", .{@errorName(err)});
-        std.process.exit(1);
-    };
-    defer lib.close();
-    const sym_count = @typeInfo(puppet.desktop.sdl3_abi.Symbols).@"struct".field_names.len;
-    try printStdout(io, "sdl3 ok: {d} symbols resolved\n", .{sym_count});
-}
-
-fn runHeadlessAcp(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    environ_map: *const std.process.Environ.Map,
-    opts: CliOptions,
-) !void {
-    const loaded = try loadSettings(gpa, io, environ_map, opts);
-    defer gpa.free(loaded.path);
-
-    var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0001, 1000);
-    defer rt.deinit();
-
-    _ = loadInitialModel(io, environ_map, &rt, opts.model_path);
-
-    var in_buf: [65536]u8 = undefined;
-    var fr = std.Io.File.stdin().readerStreaming(io, &in_buf);
-    const reader = &fr.interface;
-
-    var out_buf: [8192]u8 = undefined;
-    var fw: std.Io.File.Writer = .init(.stdout(), io, &out_buf);
-    const writer = &fw.interface;
-
-    var now_ms: u64 = 1000;
-    while (try reader.takeDelimiter('\n')) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-
-        _ = rt.ingestAcpLine(line, now_ms) catch continue;
-        now_ms += 50;
-        const snap = try rt.step(0.05, now_ms, .{});
-
-        const Telemetry = struct {
-            emotion: []const u8,
-            activity: []const u8,
-            mouth_open: f32,
-            pacer_mode: []const u8,
-            target_fps: u16,
-        };
-        const row = try std.json.Stringify.valueAlloc(gpa, Telemetry{
-            .emotion = snap.emotion.toName(),
-            .activity = @tagName(snap.activity),
-            .mouth_open = snap.pose.mouth_open,
-            .pacer_mode = @tagName(snap.pacer_mode),
-            .target_fps = snap.target_fps,
-        }, .{ .whitespace = .minified });
-        defer gpa.free(row);
-
-        try writer.writeAll(row);
-        try writer.writeByte('\n');
-        try writer.flush();
-    }
+fn isDefaultWindowDimensions(w: puppet.core.settings.WindowSettings) bool {
+    return (w.width == 360 and w.height == 480) or
+        (w.width == 450 and w.height == 600) or
+        (w.width * 3 < w.height);
 }
 
 fn runDesktop(
     gpa: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
-    opts: CliOptions,
 ) !void {
-    const loaded = try loadSettings(gpa, io, environ_map, opts);
-    defer gpa.free(loaded.path);
+    const config_dir = try puppet.core.settings.AppSettings.resolveConfigDirAlloc(gpa, environ_map);
+    defer gpa.free(config_dir);
 
+    const primary_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{
+        config_dir,
+        puppet.core.settings.primary_file_name,
+    });
+    defer gpa.free(primary_path);
+    const had_existing_primary = if (std.Io.Dir.cwd().access(io, primary_path, .{})) |_| true else |_| false;
+
+    var acp_inbox: puppet.acp.AcpInbox = .{};
+    defer acp_inbox.deinit(gpa);
+
+    var diag: puppet.core.toml.Diagnostic = .{};
+    var config_store = puppet.web.ConfigStore.initFromDir(
+        gpa,
+        io,
+        config_dir,
+        true,
+        &acp_inbox,
+        &diag,
+    ) catch |err| {
+        if (diag.message.len > 0) {
+            try printStderr(
+                io,
+                "puppet config error ({s}:{d}): {s}\n",
+                .{ primary_path, diag.line, diag.message },
+            );
+        } else {
+            try printStderr(io, "puppet config error ({s}): {s}\n", .{ primary_path, @errorName(err) });
+        }
+        return err;
+    };
+    defer config_store.deinit();
+
+    const initial_settings = config_store.getSettings(io);
     const start_ms = @as(u64, @intCast(@max(0, std.Io.Clock.awake.now(io).toMilliseconds())));
-    var rt = try puppet.PuppetRuntime.init(gpa, loaded.settings, 0x5055_5050_4554_0002, start_ms);
+    var rt = try puppet.PuppetRuntime.init(gpa, initial_settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
 
-    var load_outcome = loadInitialModel(io, environ_map, &rt, opts.model_path);
+    var load_outcome = loadConfiguredModel(io, environ_map, &rt);
 
-    const is_default_size = (loaded.settings.window.width == 360 and loaded.settings.window.height == 480) or
-        (loaded.settings.window.width == 450 and loaded.settings.window.height == 600) or
-        (loaded.settings.window.width * 3 < loaded.settings.window.height);
+    const sdl_path_slice = rt.settings.window.sdlPath();
     var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, rt.settings, .{
-        .auto_size_window = !loaded.loaded_from_file or is_default_size,
-        .sdl_path = opts.sdl_path,
+        .auto_size_window = !had_existing_primary or isDefaultWindowDimensions(initial_settings.window),
+        .sdl_path = if (sdl_path_slice.len > 0) sdl_path_slice else null,
     });
     defer app.deinit();
     rt.applySettings(app.settings);
 
-    var config_bridge = puppet.web.ConfigBridge.init(rt.settings, loaded.path);
-    config_bridge.updateStatus(io, .{
+    var acp_runner = puppet.acp.AcpRunner.init(gpa, io, &acp_inbox);
+    defer acp_runner.deinit();
+    acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
+
+    config_store.updateStatus(io, .{
         .fps = @floatFromInt(rt.settings.performance.active_fps),
         .target_fps = rt.settings.performance.active_fps,
+        .pacer_mode = @tagName(rt.pacer.mode(start_ms)),
         .emotion = rt.acp_engine.emotion,
         .activity = rt.acp_engine.activity,
         .model_kind = rt.settings.model.kind,
         .model_path = rt.settings.model.modelPath(),
         .load_outcome = @tagName(load_outcome),
+        .window_width = app.settings.window.width,
+        .window_height = app.settings.window.height,
+        .acp_running = acp_runner.isRunning(),
+        .acp_protocol = rt.acp_engine.negotiated_protocol,
+        .acp_processed_frames = rt.acp_engine.processed_frames,
     });
 
-    const config_server = try puppet.web.ConfigServer.start(gpa, io, &config_bridge, .{
-        .port = opts.config_port,
-        .fallback_ephemeral = !opts.config_port_explicit,
+    const static_dir_slice = rt.settings.web.staticDir();
+    const config_server = try puppet.web.ConfigServer.start(gpa, io, &config_store, .{
+        .host = rt.settings.web.host(),
+        .port = rt.settings.web.port,
+        .fallback_ephemeral = rt.settings.web.fallback_ephemeral,
+        .static_dir = if (static_dir_slice.len > 0) static_dir_slice else null,
     });
     defer config_server.deinit();
 
-    var acp_inbox: puppet.acp.AcpInbox = .{};
-    defer acp_inbox.deinit(gpa);
-    var acp_runner = puppet.acp.AcpRunner.init(gpa, io, &acp_inbox);
-    defer acp_runner.deinit();
-    acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
+    if (rt.settings.web.open_browser) {
+        if (config_server.urlAlloc(gpa)) |url| {
+            defer gpa.free(url);
+            openUrlInBrowser(io, url);
+        } else |_| {}
+    }
 
     var drained_lines: std.ArrayList([]u8) = .empty;
     defer {
@@ -367,36 +199,45 @@ fn runDesktop(
         }
         app.pointer_events.clearRetainingCapacity();
 
-        if (config_bridge.takePendingUpdate(io)) |pending| {
+        const actions = config_store.takePendingActions(io);
+        if (actions.shutdown) {
+            app.running = false;
+            break;
+        }
+        if (actions.reset_acp) {
+            rt.resetAcpState();
+            app.pacer.markActivity(now_ticks);
+        }
+
+        if (actions.settings) |next_settings| {
             var prev_path_buf: [puppet.core.settings.path_capacity]u8 = undefined;
             const prev_slice = rt.settings.model.modelPath();
             const prev_len = @min(prev_slice.len, prev_path_buf.len);
             @memcpy(prev_path_buf[0..prev_len], prev_slice[0..prev_len]);
             const prev_kind = rt.settings.model.kind;
 
-            rt.applySettings(pending.settings);
+            rt.applySettings(next_settings);
             app.settings = rt.settings;
             app.applySettingsSync();
             app.settings_changed = false;
+            acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
             const next_path = rt.settings.model.modelPath();
             if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
-                load_outcome = loadInitialModel(io, environ_map, &rt, if (next_path.len > 0) next_path else null);
+                load_outcome = loadConfiguredModel(io, environ_map, &rt);
                 app.settings = rt.settings;
             }
-            if (pending.save) {
-                saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
-            }
-            config_bridge.syncFromRuntime(io, &rt.settings);
             app.pacer.markActivity(now_ticks);
         } else if (app.settings_changed) {
             app.settings_changed = false;
             rt.applySettings(app.settings);
-            config_bridge.syncFromRuntime(io, &rt.settings);
-            saveSettings(gpa, io, loaded.path, &rt.settings) catch {};
+            config_store.syncWindowFromRuntime(io, rt.settings.window);
         }
 
-        if (config_bridge.takePendingEmotion(io)) |emo| {
+        if (actions.reset_view) {
+            app.pacer.markActivity(now_ticks);
+        }
+        if (actions.preview_emotion) |emo| {
             rt.setPreviewEmotion(emo);
             app.preview_emotion = null;
             app.pacer.markActivity(now_ticks);
@@ -409,14 +250,20 @@ fn runDesktop(
             @floatFromInt(snap.target_fps);
         smoothed_fps = if (smoothed_fps <= 0.0) inst_fps else smoothed_fps * 0.85 + inst_fps * 0.15;
 
-        config_bridge.updateStatus(io, .{
+        config_store.updateStatus(io, .{
             .fps = smoothed_fps,
             .target_fps = snap.target_fps,
+            .pacer_mode = @tagName(snap.pacer_mode),
             .emotion = snap.emotion,
             .activity = snap.activity,
             .model_kind = rt.settings.model.kind,
             .model_path = rt.settings.model.modelPath(),
             .load_outcome = @tagName(load_outcome),
+            .window_width = app.settings.window.width,
+            .window_height = app.settings.window.height,
+            .acp_running = acp_runner.isRunning(),
+            .acp_protocol = rt.acp_engine.negotiated_protocol,
+            .acp_processed_frames = rt.acp_engine.processed_frames,
         });
 
         const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), null);
@@ -424,38 +271,21 @@ fn runDesktop(
     }
 }
 
-test "CliOptions.parse handles desktop flags, config port, proxy passthrough, and query flags" {
+test "validateZeroCliArgs accepts empty invocation and rejects all command-line flags or subcommands" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
-            const pick = smith.valueRangeAtMost(u8, 0, 4);
-            switch (pick) {
-                0 => {
-                    const args = [_][]const u8{ "puppet", "--version" };
-                    const opts = try CliOptions.parse(&args);
-                    try std.testing.expectEqual(Mode.version, opts.mode);
-                    try std.testing.expectEqual(@as(u16, 4173), opts.config_port);
-                    try std.testing.expect(!opts.config_port_explicit);
-                },
-                1 => {
-                    const args = [_][]const u8{ "puppet", "--check-sdl3", "--sdl-path", "/tmp/libSDL3.so.0" };
-                    const opts = try CliOptions.parse(&args);
-                    try std.testing.expectEqual(Mode.check_sdl3, opts.mode);
-                    try std.testing.expectEqualStrings("/tmp/libSDL3.so.0", opts.sdl_path.?);
-                },
-                2 => {
-                    const args = [_][]const u8{ "puppet", "--config-port", "4999", "--model", "hiyori.model3.json", "--headless-acp" };
-                    const opts = try CliOptions.parse(&args);
-                    try std.testing.expectEqual(Mode.headless_acp, opts.mode);
-                    try std.testing.expectEqual(@as(u16, 4999), opts.config_port);
-                    try std.testing.expect(opts.config_port_explicit);
-                    try std.testing.expectEqualStrings("hiyori.model3.json", opts.model_path.?);
-                },
-                3, 4 => {
-                    const args = [_][]const u8{ "puppet", "--unknown-flag" };
-                    try std.testing.expectError(error.UnknownArgument, CliOptions.parse(&args));
-                },
-                else => {},
-            }
+            const empty_invocation = [_][]const u8{"puppet"};
+            try validateZeroCliArgs(&empty_invocation);
+
+            const rejected = [_][]const []const u8{
+                &.{ "puppet", "--help" },
+                &.{ "puppet", "--version" },
+                &.{ "puppet", "--config-port", "4173" },
+                &.{ "puppet", "proxy", "--", "agy", "acp" },
+                &.{ "puppet", "--headless-acp" },
+            };
+            const pick = rejected[smith.valueRangeAtMost(u8, 0, @intCast(rejected.len - 1))];
+            try std.testing.expectError(error.CliNotSupported, validateZeroCliArgs(pick));
         }
     }.property, .{});
 }

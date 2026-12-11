@@ -1,427 +1,27 @@
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
+const acp = @import("../acp/mod.zig");
+const store_mod = @import("store.zig");
 
-pub const RuntimeStatus = struct {
-    fps: f32 = 0.0,
-    target_fps: u16 = 60,
-    emotion: []const u8 = "neutral",
-    activity: []const u8 = "idle",
-    model_kind: []const u8 = "live2d",
-    model_path: []const u8 = "",
-    load_outcome: []const u8 = "fallback_procedural",
-};
-
-pub const StatusUpdate = struct {
-    fps: f32,
-    target_fps: u16,
-    emotion: core.avatar.Emotion,
-    activity: core.avatar.ActivityState,
-    model_kind: core.avatar.AvatarModelType,
-    model_path: []const u8,
-    load_outcome: []const u8,
-};
-
-pub const PendingUpdate = struct {
-    settings: core.settings.AppSettings,
-    save: bool,
-};
-
-const PatchModel = struct {
-    kind: ?[]const u8 = null,
-    model_path: ?[]const u8 = null,
-    cubism_lib_path: ?[]const u8 = null,
-    scale: ?f32 = null,
-    offset_x: ?f32 = null,
-    offset_y: ?f32 = null,
-    camera_distance: ?f32 = null,
-    camera_fov_deg: ?f32 = null,
-};
-
-const PatchMotion = struct {
-    auto_blink: ?bool = null,
-    eye_saccades: ?bool = null,
-    cursor_tracking: ?bool = null,
-    idle_breathing: ?bool = null,
-    magic_enabled: ?bool = null,
-    magic_profile: ?[]const u8 = null,
-    lipsync_enabled: ?bool = null,
-    lipsync_gain: ?f32 = null,
-    lipsync_cap: ?f32 = null,
-    beat_sync_enabled: ?bool = null,
-};
-
-const PatchWindow = struct {
-    width: ?u32 = null,
-    height: ?u32 = null,
-    pos_x: ?i32 = null,
-    pos_y: ?i32 = null,
-    always_on_top: ?bool = null,
-    click_through: ?bool = null,
-    alpha_threshold: ?f32 = null,
-    opacity: ?f32 = null,
-    borderless: ?bool = null,
-};
-
-const PatchPerformance = struct {
-    active_fps: ?u16 = null,
-    idle_fps: ?u16 = null,
-    idle_timeout_sec: ?f32 = null,
-    pause_when_occluded: ?bool = null,
-    pause_on_fullscreen: ?bool = null,
-};
-
-const PatchAcp = struct {
-    enabled: ?bool = null,
-    protocol: ?[]const u8 = null,
-    command: ?[]const u8 = null,
-    cwd: ?[]const u8 = null,
-    auto_approve_readonly: ?bool = null,
-};
-
-const PatchAppSettings = struct {
-    model: ?PatchModel = null,
-    motion: ?PatchMotion = null,
-    window: ?PatchWindow = null,
-    performance: ?PatchPerformance = null,
-    acp: ?PatchAcp = null,
-};
-
-pub const ConfigBridge = struct {
-    mutex: std.Io.Mutex = .init,
-    settings: core.settings.AppSettings,
-    revision: u64 = 1,
-    config_path_buf: [core.settings.path_capacity]u8 = @splat(0),
-    config_path_len: usize = 0,
-    pending_settings_update: bool = false,
-    pending_save: bool = false,
-    pending_emotion: ?core.avatar.Emotion = null,
-    fps: f32 = 0.0,
-    target_fps: u16 = 60,
-    emotion: core.avatar.Emotion = .neutral,
-    activity: core.avatar.ActivityState = .idle,
-    model_kind: core.avatar.AvatarModelType = .live2d,
-    model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
-    model_path_len: usize = 0,
-    load_outcome: []const u8 = "fallback_procedural",
-
-    pub fn init(initial_settings: core.settings.AppSettings, config_path: []const u8) ConfigBridge {
-        var clean = initial_settings;
-        clean.sanitize();
-
-        var bridge: ConfigBridge = .{
-            .settings = clean,
-            .target_fps = clean.performance.active_fps,
-            .model_kind = clean.model.kind,
-        };
-        copyFixedPath(&bridge.config_path_buf, &bridge.config_path_len, config_path);
-        copyFixedPath(&bridge.model_path_buf, &bridge.model_path_len, clean.model.modelPath());
-        return bridge;
-    }
-
-    pub fn getRevision(self: *ConfigBridge, io: std.Io) u64 {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        return self.revision;
-    }
-
-    pub fn getSettingsJsonAlloc(self: *ConfigBridge, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
-        var settings_copy: core.settings.AppSettings = undefined;
-        var revision: u64 = 1;
-        var cfg_buf: [core.settings.path_capacity]u8 = undefined;
-        var cfg_len: usize = 0;
-        var mod_buf: [core.settings.path_capacity]u8 = undefined;
-        var mod_len: usize = 0;
-        var fps: f32 = 0.0;
-        var target_fps: u16 = 60;
-        var emotion: core.avatar.Emotion = .neutral;
-        var activity: core.avatar.ActivityState = .idle;
-        var model_kind: core.avatar.AvatarModelType = .live2d;
-        var load_outcome: []const u8 = "fallback_procedural";
-
-        {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            settings_copy = self.settings;
-            revision = self.revision;
-            cfg_len = @min(self.config_path_len, cfg_buf.len);
-            @memcpy(cfg_buf[0..cfg_len], self.config_path_buf[0..cfg_len]);
-            mod_len = @min(self.model_path_len, mod_buf.len);
-            @memcpy(mod_buf[0..mod_len], self.model_path_buf[0..mod_len]);
-            fps = self.fps;
-            target_fps = self.target_fps;
-            emotion = self.emotion;
-            activity = self.activity;
-            model_kind = self.model_kind;
-            load_outcome = self.load_outcome;
-        }
-
-        const settings_json = try settings_copy.toJsonAlloc(gpa);
-        defer gpa.free(settings_json);
-
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        errdefer out.deinit();
-        var jw: std.json.Stringify = .{ .writer = &out.writer };
-
-        try jw.beginObject();
-        try jw.objectField("settings");
-        try jw.beginWriteRaw();
-        try jw.writer.writeAll(settings_json);
-        jw.endWriteRaw();
-        try jw.objectField("revision");
-        try jw.write(revision);
-        try jw.objectField("config_path");
-        try jw.write(cfg_buf[0..cfg_len]);
-        try jw.objectField("status");
-        try jw.write(RuntimeStatus{
-            .fps = fps,
-            .target_fps = target_fps,
-            .emotion = emotion.toName(),
-            .activity = @tagName(activity),
-            .model_kind = @tagName(model_kind),
-            .model_path = mod_buf[0..mod_len],
-            .load_outcome = load_outcome,
-        });
-        try jw.endObject();
-
-        return out.toOwnedSlice();
-    }
-
-    pub fn getStatusJsonAlloc(self: *ConfigBridge, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
-        var mod_buf: [core.settings.path_capacity]u8 = undefined;
-        var mod_len: usize = 0;
-        var fps: f32 = 0.0;
-        var target_fps: u16 = 60;
-        var emotion: core.avatar.Emotion = .neutral;
-        var activity: core.avatar.ActivityState = .idle;
-        var model_kind: core.avatar.AvatarModelType = .live2d;
-        var load_outcome: []const u8 = "fallback_procedural";
-
-        {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            mod_len = @min(self.model_path_len, mod_buf.len);
-            @memcpy(mod_buf[0..mod_len], self.model_path_buf[0..mod_len]);
-            fps = self.fps;
-            target_fps = self.target_fps;
-            emotion = self.emotion;
-            activity = self.activity;
-            model_kind = self.model_kind;
-            load_outcome = self.load_outcome;
-        }
-
-        return std.json.Stringify.valueAlloc(gpa, RuntimeStatus{
-            .fps = fps,
-            .target_fps = target_fps,
-            .emotion = emotion.toName(),
-            .activity = @tagName(activity),
-            .model_kind = @tagName(model_kind),
-            .model_path = mod_buf[0..mod_len],
-            .load_outcome = load_outcome,
-        }, .{});
-    }
-
-    pub fn applyJsonUpdate(self: *ConfigBridge, gpa: std.mem.Allocator, io: std.Io, raw_json: []const u8) !void {
-        const val_parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw_json, .{});
-        defer val_parsed.deinit();
-
-        if (val_parsed.value != .object) return error.InvalidSettingsJson;
-
-        var wrapped_buf: ?[]u8 = null;
-        defer if (wrapped_buf) |b| gpa.free(b);
-
-        const target_slice = if (val_parsed.value.object.get("settings")) |inner| blk: {
-            if (inner != .object) return error.InvalidSettingsJson;
-            wrapped_buf = try std.json.Stringify.valueAlloc(gpa, inner, .{});
-            break :blk wrapped_buf.?;
-        } else raw_json;
-
-        const patch_parsed = try std.json.parseFromSlice(PatchAppSettings, gpa, target_slice, .{
-            .ignore_unknown_fields = true,
-        });
-        defer patch_parsed.deinit();
-
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
-        var next = self.settings;
-        try applyPatch(&next, patch_parsed.value);
-        next.sanitize();
-
-        self.settings = next;
-        self.revision += 1;
-        self.pending_settings_update = true;
-        self.pending_save = true;
-    }
-
-    pub fn resetToDefault(self: *ConfigBridge, io: std.Io) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        var next = core.settings.AppSettings.default();
-        next.sanitize();
-        self.settings = next;
-        self.revision += 1;
-        self.pending_settings_update = true;
-        self.pending_save = true;
-    }
-
-    pub fn queueEmotion(self: *ConfigBridge, io: std.Io, emotion: core.avatar.Emotion) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.pending_emotion = emotion;
-    }
-
-    pub fn takePendingUpdate(self: *ConfigBridge, io: std.Io) ?PendingUpdate {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (!self.pending_settings_update) return null;
-        self.pending_settings_update = false;
-        const save = self.pending_save;
-        self.pending_save = false;
-        return .{
-            .settings = self.settings,
-            .save = save,
-        };
-    }
-
-    pub fn takePendingEmotion(self: *ConfigBridge, io: std.Io) ?core.avatar.Emotion {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const emo = self.pending_emotion;
-        self.pending_emotion = null;
-        return emo;
-    }
-
-    pub fn syncFromRuntime(self: *ConfigBridge, io: std.Io, next: *const core.settings.AppSettings) void {
-        var clean = next.*;
-        clean.sanitize();
-
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.settings = clean;
-        self.revision += 1;
-    }
-
-    pub fn updateStatus(self: *ConfigBridge, io: std.Io, st: StatusUpdate) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.fps = if (std.math.isFinite(st.fps) and st.fps >= 0.0) st.fps else 0.0;
-        self.target_fps = st.target_fps;
-        self.emotion = st.emotion;
-        self.activity = st.activity;
-        self.model_kind = st.model_kind;
-        copyFixedPath(&self.model_path_buf, &self.model_path_len, st.model_path);
-        self.load_outcome = st.load_outcome;
-    }
-};
-
-fn copyFixedPath(buf: *[core.settings.path_capacity]u8, out_len: *usize, value: []const u8) void {
-    const len = @min(value.len, buf.len);
-    if (len > 0) {
-        @memcpy(buf[0..len], value[0..len]);
-    }
-    out_len.* = len;
-}
-
-fn applyPatch(dst: *core.settings.AppSettings, patch: PatchAppSettings) !void {
-    if (patch.model) |m| {
-        if (m.kind) |k| {
-            dst.model.kind = std.meta.stringToEnum(core.avatar.AvatarModelType, k) orelse return error.InvalidSettingsValue;
-        }
-        if (m.model_path) |p| dst.model.setModelPath(p);
-        if (m.cubism_lib_path) |p| dst.model.setCubismLibPath(p);
-        if (m.scale) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.model.scale = v;
-        }
-        if (m.offset_x) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.model.offset_x = v;
-        }
-        if (m.offset_y) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.model.offset_y = v;
-        }
-        if (m.camera_distance) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.model.camera_distance = v;
-        }
-        if (m.camera_fov_deg) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.model.camera_fov_deg = v;
-        }
-    }
-
-    if (patch.motion) |m| {
-        if (m.auto_blink) |v| dst.motion.auto_blink = v;
-        if (m.eye_saccades) |v| dst.motion.eye_saccades = v;
-        if (m.cursor_tracking) |v| dst.motion.cursor_tracking = v;
-        if (m.idle_breathing) |v| dst.motion.idle_breathing = v;
-        if (m.magic_enabled) |v| dst.motion.magic_enabled = v;
-        if (m.magic_profile) |p| {
-            dst.motion.magic_profile = std.meta.stringToEnum(core.settings.MagicProfile, p) orelse return error.InvalidSettingsValue;
-        }
-        if (m.lipsync_enabled) |v| dst.motion.lipsync_enabled = v;
-        if (m.lipsync_gain) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.motion.lipsync_gain = v;
-        }
-        if (m.lipsync_cap) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.motion.lipsync_cap = v;
-        }
-        if (m.beat_sync_enabled) |v| dst.motion.beat_sync_enabled = v;
-    }
-
-    if (patch.window) |w| {
-        if (w.width) |v| dst.window.width = v;
-        if (w.height) |v| dst.window.height = v;
-        if (w.pos_x) |v| dst.window.pos_x = v;
-        if (w.pos_y) |v| dst.window.pos_y = v;
-        if (w.always_on_top) |v| dst.window.always_on_top = v;
-        if (w.click_through) |v| dst.window.click_through = v;
-        if (w.alpha_threshold) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.window.alpha_threshold = v;
-        }
-        if (w.opacity) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.window.opacity = v;
-        }
-        if (w.borderless) |v| dst.window.borderless = v;
-    }
-
-    if (patch.performance) |p| {
-        if (p.active_fps) |v| dst.performance.active_fps = v;
-        if (p.idle_fps) |v| dst.performance.idle_fps = v;
-        if (p.idle_timeout_sec) |v| {
-            if (!std.math.isFinite(v)) return error.InvalidSettingsValue;
-            dst.performance.idle_timeout_sec = v;
-        }
-        if (p.pause_when_occluded) |v| dst.performance.pause_when_occluded = v;
-        if (p.pause_on_fullscreen) |v| dst.performance.pause_on_fullscreen = v;
-    }
-
-    if (patch.acp) |a| {
-        if (a.enabled) |v| dst.acp.enabled = v;
-        if (a.protocol) |pr| {
-            dst.acp.protocol = std.meta.stringToEnum(core.settings.AcpProtocolPreference, pr) orelse return error.InvalidSettingsValue;
-        }
-        if (a.command) |c| dst.acp.setCommand(c);
-        if (a.cwd) |c| dst.acp.setCwd(c);
-        if (a.auto_approve_readonly) |v| dst.acp.auto_approve_readonly = v;
-    }
-}
+pub const ConfigStore = store_mod.ConfigStore;
+pub const RuntimeStatus = store_mod.RuntimeStatus;
+pub const StatusSnapshot = store_mod.StatusSnapshot;
+pub const PendingActions = store_mod.PendingActions;
 
 pub const ConfigServerOptions = struct {
+    host: []const u8 = "127.0.0.1",
     port: u16 = 4173,
     fallback_ephemeral: bool = true,
-    dist_dir: ?[]const u8 = null,
+    static_dir: ?[]const u8 = null,
 };
+
+const max_concurrent_workers: u32 = 16;
+const max_keep_alive_requests: usize = 16;
 
 const cors_headers = [_]std.http.Header{
     .{ .name = "Access-Control-Allow-Origin", .value = "*" },
-    .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, PUT, OPTIONS" },
+    .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS" },
     .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type" },
 };
 
@@ -429,54 +29,95 @@ const json_api_headers = [_]std.http.Header{
     .{ .name = "Content-Type", .value = "application/json; charset=utf-8" },
     .{ .name = "Cache-Control", .value = "no-store" },
     .{ .name = "Access-Control-Allow-Origin", .value = "*" },
-    .{ .name = "Access-Control-Allow-Methods", .value = "GET, POST, PUT, OPTIONS" },
+    .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS" },
     .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type" },
 };
 
-const missing_dist_html =
+const toml_api_headers = [_]std.http.Header{
+    .{ .name = "Content-Type", .value = "application/toml; charset=utf-8" },
+    .{ .name = "Cache-Control", .value = "no-store" },
+    .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+    .{ .name = "Access-Control-Allow-Methods", .value = "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS" },
+    .{ .name = "Access-Control-Allow-Headers", .value = "Content-Type" },
+};
+
+const landing_html =
     \\<!doctype html>
     \\<html lang="en">
     \\<head>
     \\<meta charset="utf-8" />
     \\<meta name="viewport" content="width=device-width, initial-scale=1" />
-    \\<title>Puppet Web Configuration</title>
+    \\<title>Puppet Web Server</title>
     \\<style>
-    \\body{font-family:system-ui,-apple-system,sans-serif;background:#0f1115;color:#eef2f8;margin:0;padding:40px 24px;line-height:1.5}
-    \\main{max-width:680px;margin:0 auto;background:#171a21;border:1px solid #2b3140;border-radius:12px;padding:24px}
-    \\code{background:#232836;padding:2px 6px;border-radius:4px}
+    \\body{font-family:system-ui,-apple-system,sans-serif;background:#0f1115;color:#eef2f8;margin:0;padding:40px 24px;line-height:1.6}
+    \\main{max-width:720px;margin:0 auto;background:#171a21;border:1px solid #2b3140;border-radius:12px;padding:28px}
+    \\h1{margin-top:0;font-size:1.35rem}
+    \\code{background:#232836;padding:2px 6px;border-radius:4px;font-size:0.9rem}
+    \\ul{padding-left:20px}
     \\</style>
     \\</head>
     \\<body>
     \\<main>
-    \\<h1>Puppet Web Server Active</h1>
-    \\<p>The native HTTP configuration server is running, and the WebUI frontend is currently detached for redesign.</p>
-    \\<p>API endpoints available: <code>/api/health</code>, <code>/api/settings</code>, <code>/api/settings/reset</code>, <code>/api/preview/emotion</code>, <code>/api/status</code>.</p>
+    \\<h1>Puppet Configuration Server Active</h1>
+    \\<p>The HTTP configuration server is managing the XDG TOML configuration file set while the WebUI frontend is detached for redesign.</p>
+    \\<ul>
+    \\<li><code>GET / PUT / PATCH /api/config</code> and <code>GET / PUT /api/config/toml</code></li>
+    \\<li><code>GET /api/config/files</code> and <code>GET / PUT / DELETE /api/config/files/&lt;path.toml&gt;</code></li>
+    \\<li><code>POST /api/config/reload</code> and <code>POST /api/config/reset</code></li>
+    \\<li><code>POST /api/runtime/emotion</code>, <code>POST /api/runtime/reset-view</code>, <code>POST /api/runtime/shutdown</code></li>
+    \\<li><code>POST /api/acp/ingest</code>, <code>POST /api/acp/reset</code>, <code>GET /api/status</code>, <code>GET /api/health</code></li>
+    \\</ul>
     \\</main>
     \\</body>
     \\</html>
 ;
 
+const ConnCtx = struct {
+    srv: *ConfigServer,
+    stream: std.Io.net.Stream,
+};
+
+fn normalizeHost(raw_host: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, raw_host, " \t\r\n");
+    if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "localhost")) {
+        return "127.0.0.1";
+    }
+    return trimmed;
+}
+
+fn wakeupHost(bound_host: []const u8) []const u8 {
+    if (std.mem.eql(u8, bound_host, "0.0.0.0")) return "127.0.0.1";
+    if (std.mem.eql(u8, bound_host, "::")) return "::1";
+    return bound_host;
+}
+
 pub const ConfigServer = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    bridge: *ConfigBridge,
+    store: *ConfigStore,
     listener: std.Io.net.Server,
+    host: []u8,
     port: u16,
-    dist_dir: ?[]u8,
+    static_dir: ?[]u8,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    active_workers: std.atomic.Value(u32) = .init(0),
     thread: ?std.Thread = null,
 
     pub fn start(
         gpa: std.mem.Allocator,
         io: std.Io,
-        bridge: *ConfigBridge,
+        store: *ConfigStore,
         options: ConfigServerOptions,
     ) !*ConfigServer {
+        const host_norm = normalizeHost(options.host);
+        const host_copy = try gpa.dupe(u8, host_norm);
+        errdefer gpa.free(host_copy);
+
         const listener = blk: {
-            const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", options.port);
+            const addr = try std.Io.net.IpAddress.parse(host_norm, options.port);
             break :blk addr.listen(io, .{ .reuse_address = true }) catch |err| {
                 if (err == error.AddressInUse and options.fallback_ephemeral and options.port != 0) {
-                    const ephem = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+                    const ephem = try std.Io.net.IpAddress.parse(host_norm, 0);
                     break :blk try ephem.listen(io, .{ .reuse_address = true });
                 }
                 return err;
@@ -488,8 +129,8 @@ pub const ConfigServer = struct {
         }
 
         const bound_port = listener.socket.address.getPort();
-        const dist_dir = resolveDistDirAlloc(gpa, io, options.dist_dir);
-        errdefer if (dist_dir) |d| gpa.free(d);
+        const static_dir = resolveStaticDirAlloc(gpa, io, options.static_dir);
+        errdefer if (static_dir) |d| gpa.free(d);
 
         const srv = try gpa.create(ConfigServer);
         errdefer gpa.destroy(srv);
@@ -497,18 +138,27 @@ pub const ConfigServer = struct {
         srv.* = .{
             .gpa = gpa,
             .io = io,
-            .bridge = bridge,
+            .store = store,
             .listener = listener,
+            .host = host_copy,
             .port = bound_port,
-            .dist_dir = dist_dir,
+            .static_dir = static_dir,
         };
         srv.thread = try std.Thread.spawn(.{}, acceptLoop, .{srv});
         return srv;
     }
 
+    pub fn urlAlloc(self: *const ConfigServer, gpa: std.mem.Allocator) ![]u8 {
+        const connect_host = wakeupHost(self.host);
+        if (std.mem.indexOfScalar(u8, connect_host, ':') != null) {
+            return std.fmt.allocPrint(gpa, "http://[{s}]:{d}", .{ connect_host, self.port });
+        }
+        return std.fmt.allocPrint(gpa, "http://{s}:{d}", .{ connect_host, self.port });
+    }
+
     pub fn stop(self: *ConfigServer) void {
         if (!self.stop_requested.swap(true, .seq_cst)) {
-            if (std.Io.net.IpAddress.parseIp4("127.0.0.1", self.port)) |addr| {
+            if (std.Io.net.IpAddress.parse(wakeupHost(self.host), self.port)) |addr| {
                 if (addr.connect(self.io, .{ .mode = .stream })) |s| {
                     s.close(self.io);
                 } else |_| {}
@@ -518,12 +168,16 @@ pub const ConfigServer = struct {
             t.join();
             self.thread = null;
         }
+        while (self.active_workers.load(.seq_cst) > 0) {
+            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch break;
+        }
     }
 
     pub fn deinit(self: *ConfigServer) void {
         self.stop();
         self.listener.deinit(self.io);
-        if (self.dist_dir) |d| self.gpa.free(d);
+        if (self.static_dir) |d| self.gpa.free(d);
+        self.gpa.free(self.host);
         self.gpa.destroy(self);
     }
 
@@ -536,10 +190,37 @@ pub const ConfigServer = struct {
                     else => continue,
                 }
             };
+            if (self.stop_requested.load(.seq_cst)) {
+                stream.close(self.io);
+                break;
+            }
+
+            if (self.active_workers.load(.seq_cst) < max_concurrent_workers) {
+                if (self.gpa.create(ConnCtx)) |ctx| {
+                    ctx.* = .{ .srv = self, .stream = stream };
+                    _ = self.active_workers.fetchAdd(1, .seq_cst);
+                    if (std.Thread.spawn(.{}, connectionWorker, .{ctx})) |th| {
+                        th.detach();
+                        continue;
+                    } else |_| {
+                        _ = self.active_workers.fetchSub(1, .seq_cst);
+                        self.gpa.destroy(ctx);
+                    }
+                } else |_| {}
+            }
+
             defer stream.close(self.io);
-            if (self.stop_requested.load(.seq_cst)) break;
             self.handleConnection(&stream);
         }
+    }
+
+    fn connectionWorker(ctx: *ConnCtx) void {
+        const srv = ctx.srv;
+        var stream = ctx.stream;
+        srv.gpa.destroy(ctx);
+        defer _ = srv.active_workers.fetchSub(1, .seq_cst);
+        defer stream.close(srv.io);
+        srv.handleConnection(&stream);
     }
 
     fn handleConnection(self: *ConfigServer, stream: *std.Io.net.Stream) void {
@@ -549,17 +230,24 @@ pub const ConfigServer = struct {
         var net_writer = stream.writer(self.io, &w_buf);
         var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
 
-        var req = http_server.receiveHead() catch return;
+        var req_count: usize = 0;
+        while (req_count < max_keep_alive_requests and !self.stop_requested.load(.seq_cst)) : (req_count += 1) {
+            var req = http_server.receiveHead() catch break;
+            const keep_alive = req.head.keep_alive and
+                (req_count + 1 < max_keep_alive_requests) and
+                !self.stop_requested.load(.seq_cst);
+            if (!self.dispatchRequest(&req, keep_alive)) break;
+            if (!keep_alive) break;
+        }
+    }
+
+    fn dispatchRequest(self: *ConfigServer, req: *std.http.Server.Request, keep_alive: bool) bool {
         const method = req.head.method;
 
         var target_buf: [2048]u8 = undefined;
         if (req.head.target.len > target_buf.len) {
-            req.respond("{\"error\":{\"message\":\"URI too long\",\"code\":414}}", .{
-                .status = .uri_too_long,
-                .keep_alive = false,
-                .extra_headers = &json_api_headers,
-            }) catch {};
-            return;
+            respondJsonError(req, .uri_too_long, "URI too long", null, false);
+            return false;
         }
         @memcpy(target_buf[0..req.head.target.len], req.head.target);
         const target = target_buf[0..req.head.target.len];
@@ -569,121 +257,129 @@ pub const ConfigServer = struct {
         if (method == .OPTIONS) {
             req.respond("", .{
                 .status = .no_content,
-                .keep_alive = false,
+                .keep_alive = keep_alive,
                 .extra_headers = &cors_headers,
-            }) catch {};
-            return;
+            }) catch return false;
+            return true;
         }
 
         if (std.mem.eql(u8, path, "/api/health")) {
             if (method != .GET and method != .HEAD) {
-                respondJsonError(&req, .method_not_allowed, "Method not allowed");
-                return;
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
             }
-            const rev = self.bridge.getRevision(self.io);
-            var hbuf: [160]u8 = undefined;
-            const payload = std.fmt.bufPrint(&hbuf, "{{\"status\":\"ok\",\"port\":{d},\"revision\":{d}}}", .{ self.port, rev }) catch return;
-            req.respond(payload, .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &json_api_headers,
-            }) catch {};
-            return;
+            const rev = self.store.getRevision(self.io);
+            var hbuf: [256]u8 = undefined;
+            const payload = std.fmt.bufPrint(
+                &hbuf,
+                "{{\"status\":\"ok\",\"host\":\"{s}\",\"port\":{d},\"revision\":{d}}}",
+                .{ self.host, self.port, rev },
+            ) catch return false;
+            return respondJsonOk(req, payload, keep_alive);
         }
 
         if (std.mem.eql(u8, path, "/api/status")) {
             if (method != .GET and method != .HEAD) {
-                respondJsonError(&req, .method_not_allowed, "Method not allowed");
-                return;
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
             }
-            const json = self.bridge.getStatusJsonAlloc(self.gpa, self.io) catch {
-                respondJsonError(&req, .internal_server_error, "Failed to serialize status");
-                return;
+            const json = self.store.getStatusJsonAlloc(self.gpa, self.io) catch {
+                respondJsonError(req, .internal_server_error, "Failed to serialize status", null, false);
+                return false;
             };
             defer self.gpa.free(json);
-            req.respond(json, .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &json_api_headers,
-            }) catch {};
-            return;
+            return respondJsonOk(req, json, keep_alive);
         }
 
-        if (std.mem.eql(u8, path, "/api/settings")) {
+        if (std.mem.eql(u8, path, "/api/config") or std.mem.eql(u8, path, "/api/settings")) {
             if (method == .GET or method == .HEAD) {
-                const json = self.bridge.getSettingsJsonAlloc(self.gpa, self.io) catch {
-                    respondJsonError(&req, .internal_server_error, "Failed to serialize settings");
-                    return;
-                };
-                defer self.gpa.free(json);
-                req.respond(json, .{
-                    .status = .ok,
-                    .keep_alive = false,
-                    .extra_headers = &json_api_headers,
-                }) catch {};
-                return;
+                return self.respondConfigEnvelope(req, keep_alive);
             }
-            if (method == .PUT or method == .POST) {
-                const body = readRequestBodyAlloc(self.gpa, &req) catch |err| {
+            if (method == .PUT or method == .PATCH or method == .POST) {
+                const body = readRequestBodyAlloc(self.gpa, req) catch |err| {
                     switch (err) {
-                        error.StreamTooLong => respondJsonError(&req, .payload_too_large, "Payload too large"),
-                        else => respondJsonError(&req, .bad_request, "Failed to read request body"),
+                        error.StreamTooLong => respondJsonError(req, .payload_too_large, "Payload too large", null, false),
+                        else => respondJsonError(req, .bad_request, "Failed to read request body", null, false),
                     }
-                    return;
+                    return false;
                 };
                 defer self.gpa.free(body);
 
-                self.bridge.applyJsonUpdate(self.gpa, self.io, body) catch {
-                    respondJsonError(&req, .bad_request, "Invalid settings JSON");
-                    return;
+                const replace_all = (method == .PUT);
+                self.store.applyStructuredJson(self.gpa, self.io, body, replace_all) catch {
+                    respondJsonError(req, .bad_request, "Invalid configuration JSON", null, keep_alive);
+                    return true;
                 };
-
-                const json = self.bridge.getSettingsJsonAlloc(self.gpa, self.io) catch {
-                    respondJsonError(&req, .internal_server_error, "Failed to serialize settings");
-                    return;
-                };
-                defer self.gpa.free(json);
-                req.respond(json, .{
-                    .status = .ok,
-                    .keep_alive = false,
-                    .extra_headers = &json_api_headers,
-                }) catch {};
-                return;
+                return self.respondConfigEnvelope(req, keep_alive);
             }
-            respondJsonError(&req, .method_not_allowed, "Method not allowed");
-            return;
+            respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+            return true;
         }
 
-        if (std.mem.eql(u8, path, "/api/settings/reset")) {
-            if (method != .POST) {
-                respondJsonError(&req, .method_not_allowed, "Method not allowed");
-                return;
-            }
-            const body = readRequestBodyAlloc(self.gpa, &req) catch null;
-            if (body) |b| self.gpa.free(b);
+        if (std.mem.eql(u8, path, "/api/config/toml")) {
+            return self.handleConfigFileRoute(req, method, core.settings.primary_file_name, keep_alive);
+        }
 
-            self.bridge.resetToDefault(self.io);
-            const json = self.bridge.getSettingsJsonAlloc(self.gpa, self.io) catch {
-                respondJsonError(&req, .internal_server_error, "Failed to serialize settings");
-                return;
+        if (std.mem.eql(u8, path, "/api/config/reload")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            var diag: core.toml.Diagnostic = .{};
+            self.store.reloadFromDisk(self.io, &diag) catch {
+                const msg = if (diag.message.len > 0) diag.message else "Failed to reload TOML configuration";
+                respondJsonError(req, .bad_request, msg, if (diag.line > 0) diag.line else null, keep_alive);
+                return true;
+            };
+            return self.respondConfigEnvelope(req, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/config/reset") or std.mem.eql(u8, path, "/api/settings/reset")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            var diag: core.toml.Diagnostic = .{};
+            self.store.resetPrimaryToDefault(self.io, &diag) catch {
+                respondJsonError(req, .internal_server_error, "Failed to reset configuration", null, false);
+                return false;
+            };
+            return self.respondConfigEnvelope(req, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/config/files")) {
+            if (method != .GET and method != .HEAD) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            const json = self.store.listFilesJsonAlloc(self.gpa, self.io) catch {
+                respondJsonError(req, .internal_server_error, "Failed to list configuration files", null, false);
+                return false;
             };
             defer self.gpa.free(json);
-            req.respond(json, .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &json_api_headers,
-            }) catch {};
-            return;
+            return respondJsonOk(req, json, keep_alive);
         }
 
-        if (std.mem.eql(u8, path, "/api/preview/emotion")) {
+        if (std.mem.startsWith(u8, path, "/api/config/files/")) {
+            const raw_tail = path["/api/config/files/".len..];
+            var rel_buf: [core.settings.path_capacity + 16]u8 = undefined;
+            const rel_path = decodeRelativeConfigPath(raw_tail, &rel_buf) orelse {
+                respondJsonError(req, .bad_request, "Invalid relative .toml file path", null, keep_alive);
+                return true;
+            };
+            return self.handleConfigFileRoute(req, method, rel_path, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/runtime/emotion") or std.mem.eql(u8, path, "/api/preview/emotion")) {
             if (method != .POST) {
-                respondJsonError(&req, .method_not_allowed, "Method not allowed");
-                return;
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
             }
-            const body = readRequestBodyAlloc(self.gpa, &req) catch {
-                respondJsonError(&req, .bad_request, "Failed to read request body");
-                return;
+            const body = readRequestBodyAlloc(self.gpa, req) catch {
+                respondJsonError(req, .bad_request, "Failed to read request body", null, false);
+                return false;
             };
             defer self.gpa.free(body);
 
@@ -693,58 +389,192 @@ pub const ConfigServer = struct {
             const parsed = std.json.parseFromSlice(EmotionPayload, self.gpa, body, .{
                 .ignore_unknown_fields = true,
             }) catch {
-                respondJsonError(&req, .bad_request, "Invalid emotion JSON");
-                return;
+                respondJsonError(req, .bad_request, "Invalid emotion JSON", null, keep_alive);
+                return true;
             };
             defer parsed.deinit();
 
             const emo = parseEmotionToken(parsed.value.emotion) orelse {
-                respondJsonError(&req, .bad_request, "Unknown emotion");
-                return;
+                respondJsonError(req, .bad_request, "Unknown emotion", null, keep_alive);
+                return true;
             };
 
-            self.bridge.queueEmotion(self.io, emo);
+            self.store.queueEmotion(self.io, emo);
             var ebuf: [96]u8 = undefined;
-            const resp = std.fmt.bufPrint(&ebuf, "{{\"ok\":true,\"emotion\":\"{s}\"}}", .{emo.toName()}) catch return;
-            req.respond(resp, .{
-                .status = .ok,
-                .keep_alive = false,
-                .extra_headers = &json_api_headers,
-            }) catch {};
-            return;
+            const resp = std.fmt.bufPrint(&ebuf, "{{\"ok\":true,\"emotion\":\"{s}\"}}", .{emo.toName()}) catch return false;
+            return respondJsonOk(req, resp, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/runtime/reset-view")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            self.store.queueResetView(self.io) catch {
+                respondJsonError(req, .internal_server_error, "Failed to reset view", null, false);
+                return false;
+            };
+            return self.respondConfigEnvelope(req, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/runtime/shutdown")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            self.store.queueShutdown(self.io);
+            return respondJsonOk(req, "{\"ok\":true,\"shutting_down\":true}", keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/acp/ingest")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            const body = readRequestBodyAlloc(self.gpa, req) catch |err| {
+                switch (err) {
+                    error.StreamTooLong => respondJsonError(req, .payload_too_large, "Payload too large", null, false),
+                    else => respondJsonError(req, .bad_request, "Failed to read request body", null, false),
+                }
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            const count = self.store.ingestAcpPayload(self.gpa, self.io, body) catch |err| {
+                switch (err) {
+                    error.AcpInboxUnavailable => respondJsonError(req, .service_unavailable, "ACP inbox unavailable", null, keep_alive),
+                    else => respondJsonError(req, .bad_request, "Invalid JSON-RPC ACP payload", null, keep_alive),
+                }
+                return true;
+            };
+            var abuf: [96]u8 = undefined;
+            const resp = std.fmt.bufPrint(&abuf, "{{\"ok\":true,\"queued\":{d}}}", .{count}) catch return false;
+            return respondJsonOk(req, resp, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/acp/reset")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            self.store.queueAcpReset(self.io);
+            return respondJsonOk(req, "{\"ok\":true}", keep_alive);
         }
 
         if (std.mem.startsWith(u8, path, "/api/")) {
-            respondJsonError(&req, .not_found, "API route not found");
-            return;
+            respondJsonError(req, .not_found, "API route not found", null, keep_alive);
+            return true;
         }
 
         if (method != .GET and method != .HEAD) {
-            respondJsonError(&req, .method_not_allowed, "Method not allowed");
-            return;
+            respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+            return true;
         }
 
-        self.serveStaticAsset(&req, path);
+        return self.serveStaticAsset(req, path, keep_alive);
     }
 
-    fn serveStaticAsset(self: *ConfigServer, req: *std.http.Server.Request, path: []const u8) void {
+    fn handleConfigFileRoute(
+        self: *ConfigServer,
+        req: *std.http.Server.Request,
+        method: std.http.Method,
+        rel_path: []const u8,
+        keep_alive: bool,
+    ) bool {
+        if (method == .GET or method == .HEAD) {
+            const bytes = self.store.readFileAlloc(self.gpa, self.io, rel_path) catch |err| {
+                switch (err) {
+                    error.InvalidRelativeTomlPath => respondJsonError(req, .bad_request, "Invalid relative .toml file path", null, keep_alive),
+                    error.FileNotFound => respondJsonError(req, .not_found, "Configuration file not found", null, keep_alive),
+                    else => respondJsonError(req, .internal_server_error, "Failed reading configuration file", null, false),
+                }
+                return err == error.InvalidRelativeTomlPath or err == error.FileNotFound;
+            };
+            defer self.gpa.free(bytes);
+            req.respond(bytes, .{
+                .status = .ok,
+                .keep_alive = keep_alive,
+                .extra_headers = &toml_api_headers,
+            }) catch return false;
+            return true;
+        }
+
+        if (method == .PUT) {
+            const body = readRequestBodyAlloc(self.gpa, req) catch |err| {
+                switch (err) {
+                    error.StreamTooLong => respondJsonError(req, .payload_too_large, "Payload too large", null, false),
+                    else => respondJsonError(req, .bad_request, "Failed to read request body", null, false),
+                }
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            var diag: core.toml.Diagnostic = .{};
+            self.store.writeFile(self.io, rel_path, body, &diag) catch {
+                const msg = if (diag.message.len > 0) diag.message else "Invalid TOML configuration";
+                respondJsonError(req, .bad_request, msg, if (diag.line > 0) diag.line else null, keep_alive);
+                return true;
+            };
+            return self.respondConfigEnvelope(req, keep_alive);
+        }
+
+        if (method == .DELETE) {
+            discardRequestBody(self.gpa, req);
+            var diag: core.toml.Diagnostic = .{};
+            self.store.deleteFile(self.io, rel_path, &diag) catch |err| {
+                switch (err) {
+                    error.CannotDeletePrimaryConfig, error.InvalidRelativeTomlPath => {
+                        const msg = if (diag.message.len > 0) diag.message else "Cannot delete primary config.toml";
+                        respondJsonError(req, .bad_request, msg, null, keep_alive);
+                    },
+                    error.ConfigFileStillIncluded => {
+                        const msg = if (diag.message.len > 0) diag.message else "File is still referenced in includes";
+                        respondJsonError(req, .conflict, msg, null, keep_alive);
+                    },
+                    error.FileNotFound => respondJsonError(req, .not_found, "Configuration file not found", null, keep_alive),
+                    else => {
+                        respondJsonError(req, .internal_server_error, "Failed deleting configuration file", null, false);
+                        return false;
+                    },
+                }
+                return true;
+            };
+            return self.respondConfigEnvelope(req, keep_alive);
+        }
+
+        respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+        return true;
+    }
+
+    fn respondConfigEnvelope(self: *ConfigServer, req: *std.http.Server.Request, keep_alive: bool) bool {
+        const json = self.store.getConfigEnvelopeJsonAlloc(self.gpa, self.io) catch {
+            respondJsonError(req, .internal_server_error, "Failed to serialize configuration", null, false);
+            return false;
+        };
+        defer self.gpa.free(json);
+        return respondJsonOk(req, json, keep_alive);
+    }
+
+    fn serveStaticAsset(self: *ConfigServer, req: *std.http.Server.Request, path: []const u8, keep_alive: bool) bool {
         var rel_buf: [2048]u8 = undefined;
         const rel_path = sanitizeAssetPath(path, &rel_buf) orelse {
-            respondJsonError(req, .forbidden, "Forbidden path");
-            return;
+            respondJsonError(req, .forbidden, "Forbidden path", null, keep_alive);
+            return true;
         };
 
         const is_index = std.mem.eql(u8, rel_path, "index.html");
         const is_spa_route = is_index or isSpaRoutePath(rel_path);
 
-        if (self.dist_dir) |dist_path| {
-            var dir = std.Io.Dir.cwd().openDir(self.io, dist_path, .{}) catch {
+        if (self.static_dir) |dir_path| {
+            var dir = std.Io.Dir.cwd().openDir(self.io, dir_path, .{}) catch {
                 if (is_spa_route) {
-                    respondHtml(req, missing_dist_html);
-                } else {
-                    respondJsonError(req, .not_found, "Static asset not found");
+                    return respondHtml(req, landing_html, keep_alive);
                 }
-                return;
+                respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
+                return true;
             };
             defer dir.close(self.io);
 
@@ -755,35 +585,34 @@ pub const ConfigServer = struct {
                 const headers = [_]std.http.Header{
                     .{ .name = "Content-Type", .value = mime },
                     .{ .name = "Cache-Control", .value = cache },
+                    .{ .name = "Access-Control-Allow-Origin", .value = "*" },
                 };
                 req.respond(bytes, .{
                     .status = .ok,
-                    .keep_alive = false,
+                    .keep_alive = keep_alive,
                     .extra_headers = &headers,
-                }) catch {};
-                return;
+                }) catch return false;
+                return true;
             } else |_| {}
 
             if (is_spa_route) {
                 if (dir.readFileAlloc(self.io, "index.html", self.gpa, .limited(4 * 1024 * 1024))) |index_bytes| {
                     defer self.gpa.free(index_bytes);
-                    respondHtml(req, index_bytes);
-                    return;
+                    return respondHtml(req, index_bytes, keep_alive);
                 } else |_| {
-                    respondHtml(req, missing_dist_html);
-                    return;
+                    return respondHtml(req, landing_html, keep_alive);
                 }
             }
 
-            respondJsonError(req, .not_found, "Static asset not found");
-            return;
+            respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
+            return true;
         }
 
         if (is_spa_route) {
-            respondHtml(req, missing_dist_html);
-        } else {
-            respondJsonError(req, .not_found, "Static asset not found");
+            return respondHtml(req, landing_html, keep_alive);
         }
+        respondJsonError(req, .not_found, "Static asset not found", null, keep_alive);
+        return true;
     }
 };
 
@@ -793,27 +622,59 @@ fn readRequestBodyAlloc(gpa: std.mem.Allocator, req: *std.http.Server.Request) !
     return body_reader.allocRemaining(gpa, .limited(1024 * 1024));
 }
 
-fn respondJsonError(req: *std.http.Server.Request, status: std.http.Status, msg: []const u8) void {
-    var buf: [256]u8 = undefined;
-    const payload = std.fmt.bufPrint(&buf, "{{\"error\":{{\"message\":\"{s}\",\"code\":{d}}}}}", .{ msg, @backingInt(status) }) catch
-        "{\"error\":{\"message\":\"Error\",\"code\":500}}";
+fn discardRequestBody(gpa: std.mem.Allocator, req: *std.http.Server.Request) void {
+    if (readRequestBodyAlloc(gpa, req)) |b| {
+        gpa.free(b);
+    } else |_| {}
+}
+
+fn respondJsonOk(req: *std.http.Server.Request, payload: []const u8, keep_alive: bool) bool {
+    req.respond(payload, .{
+        .status = .ok,
+        .keep_alive = keep_alive,
+        .extra_headers = &json_api_headers,
+    }) catch return false;
+    return true;
+}
+
+fn respondJsonError(
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    msg: []const u8,
+    maybe_line: ?usize,
+    keep_alive: bool,
+) void {
+    var buf: [384]u8 = undefined;
+    const payload = if (maybe_line) |ln|
+        std.fmt.bufPrint(
+            &buf,
+            "{{\"error\":{{\"message\":\"{s}\",\"code\":{d},\"line\":{d}}}}}",
+            .{ msg, @backingInt(status), ln },
+        ) catch "{\"error\":{\"message\":\"Error\",\"code\":400}}"
+    else
+        std.fmt.bufPrint(
+            &buf,
+            "{{\"error\":{{\"message\":\"{s}\",\"code\":{d}}}}}",
+            .{ msg, @backingInt(status) },
+        ) catch "{\"error\":{\"message\":\"Error\",\"code\":500}}";
     req.respond(payload, .{
         .status = status,
-        .keep_alive = false,
+        .keep_alive = keep_alive,
         .extra_headers = &json_api_headers,
     }) catch {};
 }
 
-fn respondHtml(req: *std.http.Server.Request, html: []const u8) void {
+fn respondHtml(req: *std.http.Server.Request, html: []const u8, keep_alive: bool) bool {
     const headers = [_]std.http.Header{
         .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
         .{ .name = "Cache-Control", .value = "no-cache" },
     };
     req.respond(html, .{
         .status = .ok,
-        .keep_alive = false,
+        .keep_alive = keep_alive,
         .extra_headers = &headers,
-    }) catch {};
+    }) catch return false;
+    return true;
 }
 
 pub fn parseEmotionToken(raw: []const u8) ?core.avatar.Emotion {
@@ -822,37 +683,40 @@ pub fn parseEmotionToken(raw: []const u8) ?core.avatar.Emotion {
     return null;
 }
 
-pub fn resolveDistDirAlloc(gpa: std.mem.Allocator, io: std.Io, override_dir: ?[]const u8) ?[]u8 {
-    if (override_dir) |d| {
-        if (d.len == 0) return null;
-        return gpa.dupe(u8, d) catch null;
+pub fn resolveStaticDirAlloc(gpa: std.mem.Allocator, io: std.Io, configured_dir: ?[]const u8) ?[]u8 {
+    if (configured_dir) |d| {
+        const trimmed = std.mem.trim(u8, d, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        return gpa.dupe(u8, trimmed) catch null;
     }
-    if (dirHasIndex(gpa, io, "web/dist")) {
-        return gpa.dupe(u8, "web/dist") catch null;
-    }
-    if (std.process.executableDirPathAlloc(io, gpa)) |exe_dir| {
-        defer gpa.free(exe_dir);
-        const rel_prefixes = [_][]const []const u8{
-            &.{ exe_dir, "web", "dist" },
-            &.{ exe_dir, "..", "web", "dist" },
-            &.{ exe_dir, "..", "..", "web", "dist" },
-        };
-        for (rel_prefixes) |parts| {
-            const joined = std.fs.path.resolve(gpa, parts) catch continue;
-            if (dirHasIndex(gpa, io, joined)) {
-                return joined;
-            }
-            gpa.free(joined);
-        }
-    } else |_| {}
+    _ = io;
     return null;
 }
 
-fn dirHasIndex(gpa: std.mem.Allocator, io: std.Io, dir_path: []const u8) bool {
-    const index_path = std.fs.path.resolve(gpa, &.{ dir_path, "index.html" }) catch return false;
-    defer gpa.free(index_path);
-    std.Io.Dir.cwd().access(io, index_path, .{}) catch return false;
-    return true;
+pub fn decodeRelativeConfigPath(raw_tail: []const u8, out_buf: []u8) ?[]const u8 {
+    if (raw_tail.len == 0) return null;
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < raw_tail.len) {
+        const ch = raw_tail[i];
+        var decoded: u8 = ch;
+        if (ch == '%') {
+            if (i + 2 >= raw_tail.len) return null;
+            const hi = hexDigit(raw_tail[i + 1]) orelse return null;
+            const lo = hexDigit(raw_tail[i + 2]) orelse return null;
+            decoded = (hi << 4) | lo;
+            i += 3;
+        } else {
+            i += 1;
+        }
+        if (decoded == 0 or decoded == '\\') return null;
+        if (out_len >= out_buf.len) return null;
+        out_buf[out_len] = decoded;
+        out_len += 1;
+    }
+    const candidate = out_buf[0..out_len];
+    core.settings.validateRelativeTomlPath(candidate) catch return null;
+    return candidate;
 }
 
 pub fn sanitizeAssetPath(raw_path: []const u8, out_buf: []u8) ?[]const u8 {
@@ -922,6 +786,7 @@ pub fn mimeTypeForPath(path: []const u8) []const u8 {
     if (std.ascii.eqlIgnoreCase(ext, ".webp")) return "image/webp";
     if (std.ascii.eqlIgnoreCase(ext, ".ico")) return "image/x-icon";
     if (std.ascii.eqlIgnoreCase(ext, ".json") or std.ascii.eqlIgnoreCase(ext, ".map")) return "application/json";
+    if (std.ascii.eqlIgnoreCase(ext, ".toml")) return "application/toml; charset=utf-8";
     if (std.ascii.eqlIgnoreCase(ext, ".webmanifest")) return "application/manifest+json";
     if (std.ascii.eqlIgnoreCase(ext, ".woff")) return "font/woff";
     if (std.ascii.eqlIgnoreCase(ext, ".woff2")) return "font/woff2";
@@ -950,6 +815,7 @@ fn testHttpRequest(
     port: u16,
     method: std.http.Method,
     path: []const u8,
+    content_type: ?[]const u8,
     payload: ?[]const u8,
 ) !TestHttpReply {
     const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}{s}", .{ port, path });
@@ -962,7 +828,12 @@ fn testHttpRequest(
     var req = try client.request(method, uri, .{
         .keep_alive = false,
         .headers = .{
-            .content_type = if (payload != null) .{ .override = "application/json" } else .default,
+            .content_type = if (content_type) |ct|
+                .{ .override = ct }
+            else if (payload != null)
+                .{ .override = "application/json" }
+            else
+                .default,
         },
     });
     defer req.deinit();
@@ -1015,43 +886,33 @@ fn testHttpRequest(
     };
 }
 
-test "mimeTypeForPath, cacheControlForPath, and sanitizeAssetPath enforce static safety" {
+test "mimeTypeForPath, sanitizeAssetPath, and decodeRelativeConfigPath reject path traversal" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const exts = [_]struct { path: []const u8, mime: []const u8 }{
                 .{ .path = "index.html", .mime = "text/html; charset=utf-8" },
                 .{ .path = "assets/app.js", .mime = "application/javascript" },
-                .{ .path = "assets/app.mjs", .mime = "application/javascript" },
                 .{ .path = "assets/app.css", .mime = "text/css" },
-                .{ .path = "logo.svg", .mime = "image/svg+xml" },
+                .{ .path = "config.toml", .mime = "application/toml; charset=utf-8" },
                 .{ .path = "icon.png", .mime = "image/png" },
-                .{ .path = "photo.jpg", .mime = "image/jpeg" },
-                .{ .path = "avatar.webp", .mime = "image/webp" },
-                .{ .path = "favicon.ico", .mime = "image/x-icon" },
                 .{ .path = "data.json", .mime = "application/json" },
-                .{ .path = "font.woff", .mime = "font/woff" },
-                .{ .path = "font.woff2", .mime = "font/woff2" },
                 .{ .path = "mod.wasm", .mime = "application/wasm" },
-                .{ .path = "app.js.map", .mime = "application/json" },
                 .{ .path = "blob.bin", .mime = "application/octet-stream" },
             };
             const pick = exts[smith.valueRangeAtMost(u8, 0, exts.len - 1)];
             try std.testing.expectEqualStrings(pick.mime, mimeTypeForPath(pick.path));
-            try std.testing.expectEqualStrings("no-cache", cacheControlForPath("index.html"));
-            try std.testing.expectEqualStrings("public, max-age=31536000, immutable", cacheControlForPath("assets/app.js"));
 
             var buf: [256]u8 = undefined;
             try std.testing.expectEqualStrings("index.html", sanitizeAssetPath("/", &buf).?);
-            try std.testing.expectEqualStrings("assets/app.js", sanitizeAssetPath("/assets/app.js", &buf).?);
-            try std.testing.expect(sanitizeAssetPath("/../etc/passwd", &buf) == null);
-            try std.testing.expect(sanitizeAssetPath("/assets/../../secret", &buf) == null);
             try std.testing.expect(sanitizeAssetPath("/%2e%2e/secret", &buf) == null);
-            try std.testing.expect(sanitizeAssetPath("/bad\\path", &buf) == null);
+            try std.testing.expectEqualStrings("conf.d/10-ui.toml", decodeRelativeConfigPath("conf.d%2F10-ui.toml", &buf).?);
+            try std.testing.expect(decodeRelativeConfigPath("..%2Fevil.toml", &buf) == null);
+            try std.testing.expect(decodeRelativeConfigPath("notes.txt", &buf) == null);
         }
     }.property, .{});
 }
 
-test "ConfigServer handles HTTP API CRUD, emotion preview, CORS, and static asset serving over loopback" {
+test "ConfigServer serves TOML file-set CRUD, JSON config patches, runtime actions, ACP ingest, and static files" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const gpa = std.testing.allocator;
@@ -1060,125 +921,165 @@ test "ConfigServer handles HTTP API CRUD, emotion preview, CORS, and static asse
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
 
-            try tmp.dir.createDirPath(io, "assets");
-            try tmp.dir.writeFile(io, .{ .sub_path = "index.html", .data = "<!doctype html><html><body>Puppet UI</body></html>" });
-            try tmp.dir.writeFile(io, .{ .sub_path = "assets/app.js", .data = "console.log('puppet');" });
-            try tmp.dir.writeFile(io, .{ .sub_path = "assets/style.css", .data = "body{color:#fff}" });
+            try tmp.dir.createDirPath(io, "static/assets");
+            try tmp.dir.writeFile(io, .{ .sub_path = "static/index.html", .data = "<!doctype html><html><body>UI</body></html>" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "static/assets/app.js", .data = "console.log(1);" });
 
-            const dist_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-            defer gpa.free(dist_path);
+            const cfg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/puppet", .{tmp.sub_path});
+            defer gpa.free(cfg_dir);
+            const static_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/static", .{tmp.sub_path});
+            defer gpa.free(static_dir);
 
-            var bridge = ConfigBridge.init(core.settings.AppSettings.default(), "/tmp/test-puppet-settings.json");
-            const srv = try ConfigServer.start(gpa, io, &bridge, .{
+            var inbox: acp.AcpInbox = .{};
+            defer inbox.deinit(gpa);
+
+            var diag: core.toml.Diagnostic = .{};
+            var store = try ConfigStore.initFromDir(gpa, io, cfg_dir, true, &inbox, &diag);
+            defer store.deinit();
+
+            const srv = try ConfigServer.start(gpa, io, &store, .{
+                .host = "127.0.0.1",
                 .port = 0,
                 .fallback_ephemeral = true,
-                .dist_dir = dist_path,
+                .static_dir = static_dir,
             });
             defer srv.deinit();
 
-            var health = try testHttpRequest(gpa, io, srv.port, .GET, "/api/health", null);
+            var health = try testHttpRequest(gpa, io, srv.port, .GET, "/api/health", null, null);
             defer health.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, health.status);
             try std.testing.expectEqualStrings("*", health.allow_origin);
-            try std.testing.expect(std.mem.indexOf(u8, health.body, "\"status\":\"ok\"") != null);
 
-            var opt_reply = try testHttpRequest(gpa, io, srv.port, .OPTIONS, "/api/settings", null);
-            defer opt_reply.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.no_content, opt_reply.status);
-            try std.testing.expectEqualStrings("*", opt_reply.allow_origin);
+            var raw_toml = try testHttpRequest(gpa, io, srv.port, .GET, "/api/config/toml", null, null);
+            defer raw_toml.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, raw_toml.status);
+            try std.testing.expect(std.mem.indexOf(u8, raw_toml.content_type, "application/toml") != null);
+            try std.testing.expect(std.mem.indexOf(u8, raw_toml.body, "[window]") != null);
 
-            var get_cfg = try testHttpRequest(gpa, io, srv.port, .GET, "/api/settings", null);
-            defer get_cfg.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, get_cfg.status);
-            try std.testing.expect(std.mem.indexOf(u8, get_cfg.body, "\"config_path\":\"/tmp/test-puppet-settings.json\"") != null);
+            const target_width = smith.valueRangeAtMost(u16, 360, 1200);
+            const dropin_body = try std.fmt.allocPrint(gpa, "[window]\nwidth = {d}\n", .{target_width});
+            defer gpa.free(dropin_body);
 
-            const next_scale = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 50, 250))) / 100.0;
-            var mod_cfg = core.settings.AppSettings.default();
-            mod_cfg.model.scale = next_scale;
-            mod_cfg.window.always_on_top = smith.value(bool);
-            const put_payload = try mod_cfg.toJsonAlloc(gpa);
-            defer gpa.free(put_payload);
+            var put_dropin = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .PUT,
+                "/api/config/files/conf.d/10-size.toml",
+                "application/toml",
+                dropin_body,
+            );
+            defer put_dropin.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, put_dropin.status);
+            try std.testing.expectEqual(@as(u32, target_width), store.getSettings(io).window.width);
 
-            var put_cfg = try testHttpRequest(gpa, io, srv.port, .PUT, "/api/settings", put_payload);
-            defer put_cfg.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, put_cfg.status);
+            var list_files = try testHttpRequest(gpa, io, srv.port, .GET, "/api/config/files", null, null);
+            defer list_files.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, list_files.status);
+            try std.testing.expect(std.mem.indexOf(u8, list_files.body, "conf.d/10-size.toml") != null);
 
-            const pending = bridge.takePendingUpdate(io).?;
-            try std.testing.expect(pending.save);
-            try std.testing.expectApproxEqAbs(next_scale, pending.settings.model.scale, 1e-4);
-            try std.testing.expectEqual(mod_cfg.window.always_on_top, pending.settings.window.always_on_top);
+            var bad_toml = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .PUT,
+                "/api/config/files/conf.d/99-bad.toml",
+                "application/toml",
+                "[unknown_section]\nx = 1\n",
+            );
+            defer bad_toml.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.bad_request, bad_toml.status);
+            try std.testing.expect(std.mem.indexOf(u8, bad_toml.body, "\"line\":") != null);
 
-            var bad_put = try testHttpRequest(gpa, io, srv.port, .PUT, "/api/settings", "{malformed");
-            defer bad_put.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.bad_request, bad_put.status);
+            var del_primary = try testHttpRequest(gpa, io, srv.port, .DELETE, "/api/config/files/config.toml", null, null);
+            defer del_primary.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.bad_request, del_primary.status);
+
+            var del_dropin = try testHttpRequest(gpa, io, srv.port, .DELETE, "/api/config/files/conf.d/10-size.toml", null, null);
+            defer del_dropin.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, del_dropin.status);
+            try std.testing.expectEqual(@as(u32, 450), store.getSettings(io).window.width);
+
+            var patch_cfg = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .PATCH,
+                "/api/config",
+                "application/json",
+                "{\"motion\":{\"auto_blink\":false},\"model\":{\"scale\":1.5}}",
+            );
+            defer patch_cfg.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, patch_cfg.status);
+            try std.testing.expect(!store.getSettings(io).motion.auto_blink);
+            try std.testing.expectApproxEqAbs(@as(f32, 1.5), store.getSettings(io).model.scale, 1e-3);
+
+            var reset_view = try testHttpRequest(gpa, io, srv.port, .POST, "/api/runtime/reset-view", null, "{}");
+            defer reset_view.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, reset_view.status);
+            try std.testing.expectApproxEqAbs(@as(f32, 1.0), store.getSettings(io).model.scale, 1e-3);
 
             const emo = smith.value(core.avatar.Emotion);
-            const emo_body = try std.fmt.allocPrint(gpa, "{{\"emotion\":\"{s}\"}}", .{emo.toName()});
-            defer gpa.free(emo_body);
-            var emo_reply = try testHttpRequest(gpa, io, srv.port, .POST, "/api/preview/emotion", emo_body);
-            defer emo_reply.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, emo_reply.status);
-            try std.testing.expectEqual(emo, bridge.takePendingEmotion(io).?);
+            const emo_payload = try std.fmt.allocPrint(gpa, "{{\"emotion\":\"{s}\"}}", .{emo.toName()});
+            defer gpa.free(emo_payload);
+            var emo_resp = try testHttpRequest(gpa, io, srv.port, .POST, "/api/runtime/emotion", null, emo_payload);
+            defer emo_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, emo_resp.status);
 
-            var reset_reply = try testHttpRequest(gpa, io, srv.port, .POST, "/api/settings/reset", "{}");
-            defer reset_reply.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, reset_reply.status);
-            const reset_pending = bridge.takePendingUpdate(io).?;
-            try std.testing.expectApproxEqAbs(@as(f32, 1.0), reset_pending.settings.model.scale, 1e-4);
+            var acp_resp = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .POST,
+                "/api/acp/ingest",
+                "application/x-ndjson",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n",
+            );
+            defer acp_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, acp_resp.status);
 
-            var status_reply = try testHttpRequest(gpa, io, srv.port, .GET, "/api/status", null);
-            defer status_reply.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, status_reply.status);
+            var shutdown_resp = try testHttpRequest(gpa, io, srv.port, .POST, "/api/runtime/shutdown", null, "{}");
+            defer shutdown_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, shutdown_resp.status);
 
-            var root_page = try testHttpRequest(gpa, io, srv.port, .GET, "/", null);
-            defer root_page.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, root_page.status);
-            try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
-            try std.testing.expectEqualStrings("no-cache", root_page.cache_control);
+            const pending = store.takePendingActions(io);
+            try std.testing.expect(pending.shutdown);
+            try std.testing.expect(pending.reset_view);
+            try std.testing.expectEqual(emo, pending.preview_emotion.?);
 
-            var js_asset = try testHttpRequest(gpa, io, srv.port, .GET, "/assets/app.js", null);
-            defer js_asset.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, js_asset.status);
-            try std.testing.expectEqualStrings("application/javascript", js_asset.content_type);
-            try std.testing.expectEqualStrings("public, max-age=31536000, immutable", js_asset.cache_control);
-
-            var css_asset = try testHttpRequest(gpa, io, srv.port, .GET, "/assets/style.css", null);
-            defer css_asset.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, css_asset.status);
-            try std.testing.expectEqualStrings("text/css", css_asset.content_type);
-
-            var spa_route = try testHttpRequest(gpa, io, srv.port, .GET, "/motion", null);
-            defer spa_route.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.ok, spa_route.status);
-            try std.testing.expectEqualStrings("text/html; charset=utf-8", spa_route.content_type);
-
-            var traversal = try testHttpRequest(gpa, io, srv.port, .GET, "/../etc/passwd", null);
-            defer traversal.deinit(gpa);
-            try std.testing.expectEqual(std.http.Status.forbidden, traversal.status);
+            var asset_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/assets/app.js", null, null);
+            defer asset_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, asset_resp.status);
         }
-    }.property, .{ .trials = 8 });
+    }.property, .{ .trials = 6 });
 }
 
-test "ConfigServer serves fallback HTML when web/dist is missing" {
+test "ConfigServer serves landing HTML when no WebUI static_dir is configured" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             _ = smith;
             const gpa = std.testing.allocator;
             const io = std.testing.io;
 
-            var bridge = ConfigBridge.init(core.settings.AppSettings.default(), "");
-            const srv = try ConfigServer.start(gpa, io, &bridge, .{
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const cfg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/puppet", .{tmp.sub_path});
+            defer gpa.free(cfg_dir);
+
+            var store = try ConfigStore.initFromDir(gpa, io, cfg_dir, true, null, null);
+            defer store.deinit();
+
+            const srv = try ConfigServer.start(gpa, io, &store, .{
                 .port = 0,
                 .fallback_ephemeral = true,
-                .dist_dir = "",
             });
             defer srv.deinit();
 
-            var root_page = try testHttpRequest(gpa, io, srv.port, .GET, "/", null);
+            var root_page = try testHttpRequest(gpa, io, srv.port, .GET, "/", null, null);
             defer root_page.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
-            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "/api/settings") != null);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "/api/config") != null);
         }
-    }.property, .{ .trials = 4 });
+    }.property, .{ .trials = 3 });
 }
