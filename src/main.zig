@@ -153,7 +153,7 @@ fn loadSettings(
     var settings = puppet.core.settings.AppSettings.default();
     if (std.Io.Dir.cwd().readFileAlloc(io, cfg_path, gpa, .limited(1024 * 1024))) |raw| {
         defer gpa.free(raw);
-        if (puppet.core.settings.AppSettings.fromJsonSlice(gpa, raw)) |parsed| {
+        if (puppet.core.settings.AppSettings.fromTomlSlice(gpa, raw, null)) |parsed| {
             settings = parsed;
             loaded_from_file = true;
         } else |_| {}
@@ -172,7 +172,7 @@ fn loadSettings(
     }
     if (opts.acp_cmd) |cmd| {
         settings.acp.setCommand(cmd);
-        settings.acp.mode = .client;
+        settings.acp.enabled = true;
     }
     settings.sanitize();
     return .{ .path = cfg_path, .settings = settings, .loaded_from_file = loaded_from_file };
@@ -189,9 +189,9 @@ fn saveSettings(
             std.Io.Dir.cwd().createDirPath(io, parent) catch {};
         }
     }
-    const json = try settings.toJsonAlloc(gpa);
-    defer gpa.free(json);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
+    const encoded = try settings.toTomlAlloc(gpa);
+    defer gpa.free(encoded);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded });
 }
 
 fn loadInitialModel(

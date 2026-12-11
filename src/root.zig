@@ -195,6 +195,14 @@ pub const PuppetRuntime = struct {
         clean.sanitize();
         self.settings = clean;
         self.live2d_avatar.applySettings(&clean);
+        self.magic.switchProfile(clean.motion.magic_profile);
+        self.magic.playing = clean.motion.magic_enabled;
+        self.vrm_avatar.camera.distance = core.avatar.clampRange(clean.model.camera_distance, 0.25, 10.0);
+        self.vrm_avatar.camera.fov_deg = core.avatar.clampRange(clean.model.camera_fov_deg, 10.0, 120.0);
+        self.vrm_avatar.view_control.set(.camera_distance, self.vrm_avatar.camera.distance);
+        self.vrm_avatar.view_control.set(.camera_fov, self.vrm_avatar.camera.fov_deg);
+        self.vrm_avatar.view_control.set(.x, clean.model.offset_x);
+        self.vrm_avatar.view_control.set(.y, clean.model.offset_y);
         self.pacer.updateConfig(desktop.frame_pacer.Config.fromSettings(clean.performance));
         self.cadence.config = (.{
             .cap = clean.motion.lipsync_cap,

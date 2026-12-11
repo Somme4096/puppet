@@ -72,7 +72,7 @@ const PatchPerformance = struct {
 };
 
 const PatchAcp = struct {
-    mode: ?[]const u8 = null,
+    enabled: ?bool = null,
     protocol: ?[]const u8 = null,
     command: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
@@ -403,9 +403,7 @@ fn applyPatch(dst: *core.settings.AppSettings, patch: PatchAppSettings) !void {
     }
 
     if (patch.acp) |a| {
-        if (a.mode) |m| {
-            dst.acp.mode = std.meta.stringToEnum(core.settings.AcpMode, m) orelse return error.InvalidSettingsValue;
-        }
+        if (a.enabled) |v| dst.acp.enabled = v;
         if (a.protocol) |pr| {
             dst.acp.protocol = std.meta.stringToEnum(core.settings.AcpProtocolPreference, pr) orelse return error.InvalidSettingsValue;
         }

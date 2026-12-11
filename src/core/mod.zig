@@ -2,6 +2,7 @@ const std = @import("std");
 const prop = @import("prop");
 
 pub const avatar = @import("avatar.zig");
+pub const toml = @import("toml.zig");
 pub const settings = @import("settings.zig");
 
 test "core exports avatar and settings consistently" {
