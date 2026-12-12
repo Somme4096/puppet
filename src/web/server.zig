@@ -232,7 +232,9 @@ pub const ConfigServer = struct {
         @memcpy(target_buf[0..req.head.target.len], req.head.target);
         const target = target_buf[0..req.head.target.len];
         const q_idx = std.mem.indexOfAny(u8, target, "?#") orelse target.len;
+        const hash_idx = std.mem.indexOfScalar(u8, target, '#') orelse target.len;
         const path = target[0..q_idx];
+        const query = if (q_idx < hash_idx and target[q_idx] == '?') target[q_idx + 1 .. hash_idx] else "";
 
         if (method == .OPTIONS) {
             req.respond("", .{
@@ -444,6 +446,186 @@ pub const ConfigServer = struct {
             return respondJsonOk(req, "{\"ok\":true}", keep_alive);
         }
 
+        if (std.mem.eql(u8, path, "/api/avatars")) {
+            if (method == .GET or method == .HEAD) {
+                return self.respondAvatarsEnvelope(req, keep_alive);
+            }
+            if (method == .DELETE) {
+                discardRequestBody(self.gpa, req);
+                var id_buf: [512]u8 = undefined;
+                const avatar_id = decodeQueryParam(query, "id", &id_buf) orelse {
+                    respondJsonError(req, .bad_request, "Missing avatar id parameter", null, keep_alive);
+                    return true;
+                };
+                self.store.deleteAvatar(self.gpa, self.io, avatar_id) catch |err| {
+                    switch (err) {
+                        error.CannotDeleteBuiltinAvatar => respondJsonError(req, .bad_request, "Cannot delete built-in avatar", null, keep_alive),
+                        error.AvatarNotFound => respondJsonError(req, .not_found, "Avatar not found", null, keep_alive),
+                        else => respondJsonError(req, .bad_request, "Invalid avatar identifier", null, keep_alive),
+                    }
+                    return true;
+                };
+                return self.respondAvatarsEnvelope(req, keep_alive);
+            }
+            respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+            return true;
+        }
+
+        if (std.mem.eql(u8, path, "/api/avatars/thumb")) {
+            if (method != .GET and method != .HEAD) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            var id_buf: [512]u8 = undefined;
+            const avatar_id = decodeQueryParam(query, "id", &id_buf) orelse {
+                respondJsonError(req, .bad_request, "Missing avatar id parameter", null, keep_alive);
+                return true;
+            };
+            var thumb = self.store.getAvatarThumbnailAlloc(self.gpa, self.io, avatar_id) catch |err| {
+                switch (err) {
+                    error.AvatarNotFound => respondJsonError(req, .not_found, "Avatar not found", null, keep_alive),
+                    else => respondJsonError(req, .internal_server_error, "Failed rendering avatar preview", null, false),
+                }
+                return err == error.AvatarNotFound;
+            };
+            defer thumb.deinit(self.gpa);
+
+            const headers = [_]std.http.Header{
+                .{ .name = "Content-Type", .value = thumb.mime },
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "Access-Control-Allow-Origin", .value = "*" },
+            };
+            req.respond(thumb.bytes, .{
+                .status = .ok,
+                .keep_alive = keep_alive,
+                .extra_headers = &headers,
+            }) catch return false;
+            return true;
+        }
+
+        if (std.mem.eql(u8, path, "/api/avatars/select")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            const body = readRequestBodyAlloc(self.gpa, req) catch {
+                respondJsonError(req, .bad_request, "Failed to read request body", null, false);
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            const SelectPayload = struct {
+                id: []const u8,
+            };
+            const parsed = std.json.parseFromSlice(SelectPayload, self.gpa, body, .{
+                .ignore_unknown_fields = true,
+            }) catch {
+                respondJsonError(req, .bad_request, "Invalid select JSON", null, keep_alive);
+                return true;
+            };
+            defer parsed.deinit();
+
+            self.store.selectAvatarById(self.gpa, self.io, parsed.value.id) catch |err| {
+                switch (err) {
+                    error.AvatarNotFound => respondJsonError(req, .not_found, "Avatar not found", null, keep_alive),
+                    else => respondJsonError(req, .bad_request, "Failed selecting avatar", null, keep_alive),
+                }
+                return true;
+            };
+            return self.respondAvatarsEnvelope(req, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/avatars/upload")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            var name_buf: [256]u8 = undefined;
+            const upload_name = decodeQueryParam(query, "name", &name_buf) orelse {
+                respondJsonError(req, .bad_request, "Missing upload filename parameter", null, keep_alive);
+                return true;
+            };
+            const body = readRequestBodyWithLimitAlloc(self.gpa, req, 128 * 1024 * 1024) catch |err| {
+                switch (err) {
+                    error.StreamTooLong => respondJsonError(req, .payload_too_large, "Avatar upload exceeds 128 MiB limit", null, false),
+                    else => respondJsonError(req, .bad_request, "Failed reading upload body", null, false),
+                }
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            self.store.uploadAvatarArchiveOrVrm(self.gpa, self.io, upload_name, body) catch |err| {
+                const msg = switch (err) {
+                    error.InvalidVrmBinary => "Invalid VRM or GLB binary header",
+                    error.NoAvatarModelInArchive => "ZIP archive contains no .model3.json or .vrm/.glb file",
+                    error.UnsupportedAvatarUploadFormat => "Upload a .vrm, .glb, or Live2D .zip archive",
+                    error.ArchiveTooLarge => "Extracted archive exceeds size limit",
+                    else => "Failed storing uploaded avatar",
+                };
+                respondJsonError(req, .bad_request, msg, null, keep_alive);
+                return true;
+            };
+            return self.respondAvatarsEnvelope(req, keep_alive);
+        }
+
+        if (std.mem.startsWith(u8, path, "/api/avatars/folder/")) {
+            if (method != .PUT) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            const tail = path["/api/avatars/folder/".len..];
+            const slash_idx = std.mem.indexOfScalar(u8, tail, '/') orelse {
+                respondJsonError(req, .bad_request, "Expected /api/avatars/folder/<slug>/<path>", null, keep_alive);
+                return true;
+            };
+            var slug_buf: [128]u8 = undefined;
+            var rel_buf: [512]u8 = undefined;
+            const slug = percentDecodeSlice(tail[0..slash_idx], &slug_buf, false) orelse {
+                respondJsonError(req, .bad_request, "Invalid folder slug", null, keep_alive);
+                return true;
+            };
+            const rel_path = percentDecodeSlice(tail[slash_idx + 1 ..], &rel_buf, false) orelse {
+                respondJsonError(req, .bad_request, "Invalid relative file path", null, keep_alive);
+                return true;
+            };
+            const body = readRequestBodyWithLimitAlloc(self.gpa, req, 64 * 1024 * 1024) catch |err| {
+                switch (err) {
+                    error.StreamTooLong => respondJsonError(req, .payload_too_large, "File exceeds 64 MiB limit", null, false),
+                    else => respondJsonError(req, .bad_request, "Failed reading file body", null, false),
+                }
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            self.store.uploadAvatarFolderFile(self.gpa, self.io, slug, rel_path, body) catch {
+                respondJsonError(req, .bad_request, "Rejected unsafe folder upload path", null, keep_alive);
+                return true;
+            };
+            return respondJsonOk(req, "{\"ok\":true}", keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/avatars/finalize-folder")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            discardRequestBody(self.gpa, req);
+            var slug_buf: [128]u8 = undefined;
+            const slug = decodeQueryParam(query, "slug", &slug_buf) orelse {
+                respondJsonError(req, .bad_request, "Missing slug parameter", null, keep_alive);
+                return true;
+            };
+            self.store.finalizeAvatarFolder(self.gpa, self.io, slug) catch |err| {
+                const msg = switch (err) {
+                    error.NoLive2dModelJsonInFolder => "Uploaded folder contains no .model3.json file",
+                    else => "Failed finalizing Live2D folder upload",
+                };
+                respondJsonError(req, .bad_request, msg, null, keep_alive);
+                return true;
+            };
+            return self.respondAvatarsEnvelope(req, keep_alive);
+        }
+
         if (std.mem.startsWith(u8, path, "/api/")) {
             respondJsonError(req, .not_found, "API route not found", null, keep_alive);
             return true;
@@ -538,6 +720,15 @@ pub const ConfigServer = struct {
         return respondJsonOk(req, json, keep_alive);
     }
 
+    fn respondAvatarsEnvelope(self: *ConfigServer, req: *std.http.Server.Request, keep_alive: bool) bool {
+        const json = self.store.listAvatarsJsonAlloc(self.gpa, self.io) catch {
+            respondJsonError(req, .internal_server_error, "Failed to serialize avatars", null, false);
+            return false;
+        };
+        defer self.gpa.free(json);
+        return respondJsonOk(req, json, keep_alive);
+    }
+
     fn serveStaticAsset(self: *ConfigServer, req: *std.http.Server.Request, path: []const u8, keep_alive: bool) bool {
         var rel_buf: [2048]u8 = undefined;
         const rel_path = sanitizeAssetPath(path, &rel_buf) orelse {
@@ -601,10 +792,18 @@ pub const ConfigServer = struct {
     }
 };
 
-fn readRequestBodyAlloc(gpa: std.mem.Allocator, req: *std.http.Server.Request) ![]u8 {
-    var body_buf: [4096]u8 = undefined;
+fn readRequestBodyWithLimitAlloc(
+    gpa: std.mem.Allocator,
+    req: *std.http.Server.Request,
+    max_bytes: usize,
+) ![]u8 {
+    var body_buf: [8192]u8 = undefined;
     const body_reader = try req.readerExpectContinue(&body_buf);
-    return body_reader.allocRemaining(gpa, .limited(1024 * 1024));
+    return body_reader.allocRemaining(gpa, .limited(max_bytes));
+}
+
+fn readRequestBodyAlloc(gpa: std.mem.Allocator, req: *std.http.Server.Request) ![]u8 {
+    return readRequestBodyWithLimitAlloc(gpa, req, 1024 * 1024);
 }
 
 fn discardRequestBody(gpa: std.mem.Allocator, req: *std.http.Server.Request) void {
@@ -675,6 +874,46 @@ pub fn resolveStaticDirAlloc(gpa: std.mem.Allocator, io: std.Io, configured_dir:
         return gpa.dupe(u8, trimmed) catch null;
     }
     _ = io;
+    return null;
+}
+
+pub fn percentDecodeSlice(raw: []const u8, out_buf: []u8, plus_as_space: bool) ?[]const u8 {
+    var out_len: usize = 0;
+    var i: usize = 0;
+    while (i < raw.len) {
+        const ch = raw[i];
+        var decoded: u8 = ch;
+        if (ch == '%') {
+            if (i + 2 >= raw.len) return null;
+            const hi = hexDigit(raw[i + 1]) orelse return null;
+            const lo = hexDigit(raw[i + 2]) orelse return null;
+            decoded = (hi << 4) | lo;
+            i += 3;
+        } else if (plus_as_space and ch == '+') {
+            decoded = ' ';
+            i += 1;
+        } else {
+            i += 1;
+        }
+        if (decoded == 0) return null;
+        if (out_len >= out_buf.len) return null;
+        out_buf[out_len] = decoded;
+        out_len += 1;
+    }
+    return out_buf[0..out_len];
+}
+
+pub fn decodeQueryParam(query: []const u8, key: []const u8, out_buf: []u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], key)) continue;
+        const val = percentDecodeSlice(pair[eq + 1 ..], out_buf, true) orelse return null;
+        if (val.len == 0) return null;
+        return val;
+    }
     return null;
 }
 
@@ -1039,7 +1278,7 @@ test "ConfigServer serves TOML file-set CRUD, JSON config patches, runtime actio
     }.property, .{ .trials = 6 });
 }
 
-test "ConfigServer serves embedded Vanilla ESM WebUI when no static_dir is configured" {
+test "ConfigServer serves embedded Vanilla ESM WebUI and avatar drawer upload/select/thumb/delete endpoints" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             _ = smith;
@@ -1064,6 +1303,7 @@ test "ConfigServer serves embedded Vanilla ESM WebUI when no static_dir is confi
             defer root_page.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "id=\"upload-tile\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, root_page.body, "src=\"/app.js\"") != null);
 
             var css_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/styles.css", null, null);
@@ -1075,6 +1315,105 @@ test "ConfigServer serves embedded Vanilla ESM WebUI when no static_dir is confi
             defer js_resp.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, js_resp.status);
             try std.testing.expectEqualStrings("application/javascript", js_resp.content_type);
+
+            var list_av = try testHttpRequest(gpa, io, srv.port, .GET, "/api/avatars", null, null);
+            defer list_av.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, list_av.status);
+            try std.testing.expect(std.mem.indexOf(u8, list_av.body, "\"avatars\":") != null);
+
+            const json_chunk = "{\"asset\":{\"version\":\"2.0\"}} ";
+            var glb: std.ArrayList(u8) = .empty;
+            defer glb.deinit(gpa);
+            try glb.appendSlice(gpa, "glTF");
+            var num_buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &num_buf, 2, .little);
+            try glb.appendSlice(gpa, &num_buf);
+            std.mem.writeInt(u32, &num_buf, @intCast(12 + 8 + json_chunk.len), .little);
+            try glb.appendSlice(gpa, &num_buf);
+            std.mem.writeInt(u32, &num_buf, @intCast(json_chunk.len), .little);
+            try glb.appendSlice(gpa, &num_buf);
+            std.mem.writeInt(u32, &num_buf, 0x4E4F534A, .little);
+            try glb.appendSlice(gpa, &num_buf);
+            try glb.appendSlice(gpa, json_chunk);
+
+            var up_vrm = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .POST,
+                "/api/avatars/upload?name=TestRig.vrm",
+                "application/octet-stream",
+                glb.items,
+            );
+            defer up_vrm.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, up_vrm.status);
+            try std.testing.expect(std.mem.indexOf(u8, up_vrm.body, "vrm:testrig/testrig.vrm") != null);
+            try std.testing.expectEqual(core.avatar.AvatarModelType.vrm, store.getSettings(io).model.kind);
+
+            var thumb_vrm = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .GET,
+                "/api/avatars/thumb?id=vrm%3Atestrig%2Ftestrig.vrm",
+                null,
+                null,
+            );
+            defer thumb_vrm.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, thumb_vrm.status);
+            try std.testing.expectEqualStrings("image/png", thumb_vrm.content_type);
+            try std.testing.expect(thumb_vrm.body.len > 32);
+
+            var put_folder = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .PUT,
+                "/api/avatars/folder/haru-skin/Haru.model3.json",
+                "application/octet-stream",
+                "{\"Version\":3,\"FileReferences\":{\"Moc\":\"Haru.moc3\",\"Textures\":[]}}",
+            );
+            defer put_folder.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, put_folder.status);
+
+            var fin_folder = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .POST,
+                "/api/avatars/finalize-folder?slug=haru-skin",
+                null,
+                null,
+            );
+            defer fin_folder.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, fin_folder.status);
+            try std.testing.expectEqual(core.avatar.AvatarModelType.live2d, store.getSettings(io).model.kind);
+
+            var sel_vrm = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .POST,
+                "/api/avatars/select",
+                "application/json",
+                "{\"id\":\"vrm:testrig/testrig.vrm\"}",
+            );
+            defer sel_vrm.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, sel_vrm.status);
+            try std.testing.expectEqual(core.avatar.AvatarModelType.vrm, store.getSettings(io).model.kind);
+
+            var del_vrm = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .DELETE,
+                "/api/avatars?id=vrm%3Atestrig%2Ftestrig.vrm",
+                null,
+                null,
+            );
+            defer del_vrm.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, del_vrm.status);
+            try std.testing.expectEqual(core.avatar.AvatarModelType.live2d, store.getSettings(io).model.kind);
         }
-    }.property, .{ .trials = 3 });
+    }.property, .{ .trials = 2 });
 }

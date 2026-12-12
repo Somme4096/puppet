@@ -378,13 +378,24 @@ fn encodeStoredTestPng(
 
     var zlib_buf: std.ArrayList(u8) = .empty;
     defer zlib_buf.deinit(gpa);
-    try zlib_buf.appendSlice(gpa, &.{ 0x78, 0x01, 0x01 });
-    const raw_len_u16: u16 = @intCast(raw.items.len);
-    var blk_hdr: [4]u8 = undefined;
-    std.mem.writeInt(u16, blk_hdr[0..2], raw_len_u16, .little);
-    std.mem.writeInt(u16, blk_hdr[2..4], ~raw_len_u16, .little);
-    try zlib_buf.appendSlice(gpa, &blk_hdr);
-    try zlib_buf.appendSlice(gpa, raw.items);
+    try zlib_buf.appendSlice(gpa, &.{ 0x78, 0x01 });
+    var offset: usize = 0;
+    while (offset < raw.items.len or offset == 0) {
+        const rem = raw.items.len - offset;
+        const chunk_len: usize = @min(rem, 65535);
+        const is_final: u8 = if (offset + chunk_len >= raw.items.len) 0x01 else 0x00;
+        try zlib_buf.append(gpa, is_final);
+        const chunk_u16: u16 = @intCast(chunk_len);
+        var blk_hdr: [4]u8 = undefined;
+        std.mem.writeInt(u16, blk_hdr[0..2], chunk_u16, .little);
+        std.mem.writeInt(u16, blk_hdr[2..4], ~chunk_u16, .little);
+        try zlib_buf.appendSlice(gpa, &blk_hdr);
+        if (chunk_len > 0) {
+            try zlib_buf.appendSlice(gpa, raw.items[offset .. offset + chunk_len]);
+        }
+        offset += chunk_len;
+        if (raw.items.len == 0) break;
+    }
     var adler: std.hash.Adler32 = .{};
     adler.update(raw.items);
     var adler_buf: [4]u8 = undefined;
@@ -407,6 +418,15 @@ fn encodeStoredTestPng(
     try appendPngChunk(gpa, &png_out, .{ 'I', 'D', 'A', 'T' }, zlib_buf.items);
     try appendPngChunk(gpa, &png_out, .{ 'I', 'E', 'N', 'D' }, &.{});
     return png_out.toOwnedSlice(gpa);
+}
+
+pub fn encodeRgbaPngAlloc(
+    gpa: std.mem.Allocator,
+    width: u32,
+    height: u32,
+    rgba_src: []const u8,
+) ![]u8 {
+    return encodeStoredTestPng(gpa, width, height, 6, 0, rgba_src);
 }
 
 test "png decodeRgba decodes all five scanline filters, RGB/RGBA, and optional premultiplication" {

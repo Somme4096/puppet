@@ -2,6 +2,15 @@ const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
 const acp = @import("../acp/mod.zig");
+const avatars = @import("avatars.zig");
+
+const SerializedAvatarCard = struct {
+    id: []const u8,
+    name: []const u8,
+    kind: []const u8,
+    builtin: bool,
+    active: bool,
+};
 
 pub const RuntimeStatus = struct {
     fps: f32 = 0.0,
@@ -515,6 +524,182 @@ pub const ConfigStore = struct {
         self.acp_running = st.acp_running;
         self.acp_protocol = st.acp_protocol;
         self.acp_processed_frames = st.acp_processed_frames;
+    }
+
+    fn activateModelUnlocked(
+        self: *ConfigStore,
+        io: std.Io,
+        kind: core.avatar.AvatarModelType,
+        model_path: []const u8,
+    ) !void {
+        var next = self.loaded.settings;
+        next.model.kind = kind;
+        next.model.setModelPath(model_path);
+        next.sanitize();
+
+        const reloaded = try core.settings.savePrimarySettingsToDir(
+            self.gpa,
+            io,
+            self.config_dir,
+            &next,
+            true,
+            null,
+        );
+        self.loaded.deinit(self.gpa);
+        self.loaded = reloaded;
+        self.revision += 1;
+        self.pending_settings_sync = true;
+    }
+
+    pub fn listAvatarsJsonAlloc(self: *ConfigStore, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const list = try avatars.listAvatarsAlloc(gpa, io, self.config_dir, self.loaded.settings.model);
+        defer avatars.freeAvatarList(gpa, list);
+
+        var cards = try gpa.alloc(SerializedAvatarCard, list.len);
+        defer gpa.free(cards);
+        for (list, 0..) |item, idx| {
+            cards[idx] = .{
+                .id = item.id,
+                .name = item.name,
+                .kind = @tagName(item.kind),
+                .builtin = item.builtin,
+                .active = item.active,
+            };
+        }
+
+        const settings_json = try self.loaded.settings.toJsonAlloc(gpa);
+        defer gpa.free(settings_json);
+
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+
+        try jw.beginObject();
+        try jw.objectField("config_dir");
+        try jw.write(self.config_dir);
+        try jw.objectField("revision");
+        try jw.write(self.revision);
+        try jw.objectField("avatars");
+        try jw.write(cards);
+        try jw.objectField("settings");
+        try jw.beginWriteRaw();
+        try jw.writer.writeAll(settings_json);
+        jw.endWriteRaw();
+        try jw.endObject();
+
+        return out.toOwnedSlice();
+    }
+
+    pub fn getAvatarThumbnailAlloc(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        avatar_id: []const u8,
+    ) !avatars.ThumbnailPayload {
+        var entry = blk: {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            break :blk try avatars.findAvatarByIdAlloc(
+                gpa,
+                io,
+                self.config_dir,
+                self.loaded.settings.model,
+                avatar_id,
+            );
+        };
+        defer entry.deinit(gpa);
+        return avatars.getOrRenderThumbnailAlloc(gpa, io, self.config_dir, entry);
+    }
+
+    pub fn selectAvatarById(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        avatar_id: []const u8,
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var entry = try avatars.findAvatarByIdAlloc(
+            gpa,
+            io,
+            self.config_dir,
+            self.loaded.settings.model,
+            avatar_id,
+        );
+        defer entry.deinit(gpa);
+
+        const target_path: []const u8 = if (entry.builtin) "" else entry.model_path;
+        try self.activateModelUnlocked(io, entry.kind, target_path);
+    }
+
+    pub fn uploadAvatarArchiveOrVrm(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        raw_filename: []const u8,
+        payload: []const u8,
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var entry = try avatars.uploadSingleOrZip(gpa, io, self.config_dir, raw_filename, payload);
+        defer entry.deinit(gpa);
+
+        try self.activateModelUnlocked(io, entry.kind, entry.model_path);
+    }
+
+    pub fn uploadAvatarFolderFile(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        slug: []const u8,
+        rel_path: []const u8,
+        payload: []const u8,
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        try avatars.writeFolderFile(gpa, io, self.config_dir, slug, rel_path, payload);
+    }
+
+    pub fn finalizeAvatarFolder(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        slug: []const u8,
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var entry = try avatars.finalizeFolderUpload(gpa, io, self.config_dir, slug);
+        defer entry.deinit(gpa);
+
+        try self.activateModelUnlocked(io, entry.kind, entry.model_path);
+    }
+
+    pub fn deleteAvatar(
+        self: *ConfigStore,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        avatar_id: []const u8,
+    ) !void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        var was_active = false;
+        if (avatars.findAvatarByIdAlloc(gpa, io, self.config_dir, self.loaded.settings.model, avatar_id)) |found| {
+            var e = found;
+            was_active = e.active;
+            e.deinit(gpa);
+        } else |_| {}
+
+        try avatars.deleteAvatarById(gpa, io, self.config_dir, avatar_id);
+        if (was_active) {
+            try self.activateModelUnlocked(io, .live2d, "");
+        }
     }
 };
 
