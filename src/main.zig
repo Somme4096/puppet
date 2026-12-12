@@ -64,6 +64,59 @@ fn loadConfiguredModel(
     return rt.loadModelWithFallback(io, environ_map, req);
 }
 
+fn buildVrmMeshSlice(
+    gpa: std.mem.Allocator,
+    rt: *puppet.PuppetRuntime,
+    win_cfg: puppet.core.settings.WindowSettings,
+    verts: *std.ArrayList(puppet.desktop.sdl3_abi.SDL_Vertex),
+    indices: *std.ArrayList(c_int),
+) ?puppet.desktop.sdl3_app.MeshSlice {
+    if (rt.active_model_kind != .vrm) return null;
+    verts.clearRetainingCapacity();
+    indices.clearRetainingCapacity();
+
+    const win_w: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.width));
+    const win_h: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.height));
+    const tris = rt.vrm_avatar.projectTriangles(win_w, win_h) catch return null;
+    if (tris.len == 0) return null;
+
+    const scale = puppet.core.avatar.clampRange(rt.settings.model.scale, 0.25, 4.0);
+    const cx = win_w * 0.5;
+    const cy = win_h * 0.5;
+    const shift_x = puppet.core.avatar.clampRange(rt.settings.model.offset_x, -2.0, 2.0) * win_w * 0.25;
+    const shift_y = -puppet.core.avatar.clampRange(rt.settings.model.offset_y, -2.0, 2.0) * win_h * 0.25;
+    const op = puppet.core.avatar.clampRange(win_cfg.opacity, 0.1, 1.0);
+
+    verts.ensureTotalCapacity(gpa, tris.len * 3) catch return null;
+    indices.ensureTotalCapacity(gpa, tris.len * 3) catch return null;
+
+    for (tris) |tri| {
+        const col: puppet.desktop.sdl3_abi.SDL_FColor = .{
+            .r = @as(f32, @floatFromInt(tri.color[0])) / 255.0,
+            .g = @as(f32, @floatFromInt(tri.color[1])) / 255.0,
+            .b = @as(f32, @floatFromInt(tri.color[2])) / 255.0,
+            .a = (@as(f32, @floatFromInt(tri.color[3])) / 255.0) * op,
+        };
+        const pts = [3][2]f32{ tri.p0, tri.p1, tri.p2 };
+        for (pts) |pt| {
+            const idx: c_int = @intCast(verts.items.len);
+            const sx = cx + (pt[0] - cx) * scale + shift_x;
+            const sy = cy + (pt[1] - cy) * scale + shift_y;
+            verts.appendAssumeCapacity(.{
+                .position = .{ .x = sx, .y = sy },
+                .color = col,
+                .tex_coord = .{ .x = 0.5, .y = 0.5 },
+            });
+            indices.appendAssumeCapacity(idx);
+        }
+    }
+
+    return .{
+        .vertices = verts.items,
+        .indices = indices.items,
+    };
+}
+
 fn isDefaultWindowDimensions(w: puppet.core.settings.WindowSettings) bool {
     return (w.width == 360 and w.height == 480) or
         (w.width == 450 and w.height == 600) or
@@ -135,8 +188,8 @@ fn runDesktop(
         .pacer_mode = @tagName(rt.pacer.mode(start_ms)),
         .emotion = rt.acp_engine.emotion,
         .activity = rt.acp_engine.activity,
-        .model_kind = rt.settings.model.kind,
-        .model_path = rt.settings.model.modelPath(),
+        .model_kind = rt.active_model_kind,
+        .model_path = rt.activeModelPath(),
         .load_outcome = @tagName(load_outcome),
         .window_width = app.settings.window.width,
         .window_height = app.settings.window.height,
@@ -154,6 +207,17 @@ fn runDesktop(
     });
     defer config_server.deinit();
 
+    if (config_server.port != rt.settings.web.port) {
+        if (config_server.urlAlloc(gpa)) |url| {
+            defer gpa.free(url);
+            printStderr(
+                io,
+                "puppet web server bound to {s} (configured port {d} was already in use)\n",
+                .{ url, rt.settings.web.port },
+            ) catch {};
+        } else |_| {}
+    }
+
     if (rt.settings.web.open_browser) {
         if (config_server.urlAlloc(gpa)) |url| {
             defer gpa.free(url);
@@ -167,13 +231,24 @@ fn runDesktop(
         drained_lines.deinit(gpa);
     }
 
+    var vrm_verts: std.ArrayList(puppet.desktop.sdl3_abi.SDL_Vertex) = .empty;
+    defer vrm_verts.deinit(gpa);
+    var vrm_indices: std.ArrayList(c_int) = .empty;
+    defer vrm_indices.deinit(gpa);
+
     var smoothed_fps: f32 = 0.0;
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
+    var last_disk_poll_ms: u64 = prev_ticks;
     while (app.running) {
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
         prev_ticks = now_ticks;
         const dt = @as(f32, @floatFromInt(@max(@as(u64, 1), @min(dt_ms, 250)))) / 1000.0;
+
+        if (now_ticks -| last_disk_poll_ms >= 400) {
+            last_disk_poll_ms = now_ticks;
+            _ = config_store.pollDiskChanges(io);
+        }
 
         drained_lines.clearRetainingCapacity();
         acp_inbox.drain(gpa, io, &drained_lines) catch {};
@@ -227,6 +302,7 @@ fn runDesktop(
                 load_outcome = loadConfiguredModel(io, environ_map, &rt);
                 app.settings = rt.settings;
             }
+            app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
         } else if (app.settings_changed) {
             app.settings_changed = false;
@@ -235,11 +311,13 @@ fn runDesktop(
         }
 
         if (actions.reset_view) {
+            app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
         }
         if (actions.preview_emotion) |emo| {
             rt.setPreviewEmotion(emo);
             app.preview_emotion = null;
+            app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
         }
 
@@ -256,8 +334,8 @@ fn runDesktop(
             .pacer_mode = @tagName(snap.pacer_mode),
             .emotion = snap.emotion,
             .activity = snap.activity,
-            .model_kind = rt.settings.model.kind,
-            .model_path = rt.settings.model.modelPath(),
+            .model_kind = rt.active_model_kind,
+            .model_path = rt.activeModelPath(),
             .load_outcome = @tagName(load_outcome),
             .window_width = app.settings.window.width,
             .window_height = app.settings.window.height,
@@ -266,7 +344,8 @@ fn runDesktop(
             .acp_processed_frames = rt.acp_engine.processed_frames,
         });
 
-        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), null);
+        const vrm_mesh = buildVrmMeshSlice(gpa, &rt, app.settings.window, &vrm_verts, &vrm_indices);
+        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), vrm_mesh);
         if (!keep_running) break;
     }
 }

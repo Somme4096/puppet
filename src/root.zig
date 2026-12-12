@@ -139,6 +139,9 @@ pub const PuppetRuntime = struct {
     live2d_avatar: live2d.Live2dAvatar,
     vrm_avatar: vrm.backend.VrmAvatar,
     pacer: desktop.frame_pacer.FramePacer,
+    active_model_kind: core.avatar.AvatarModelType = .live2d,
+    active_model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
+    active_model_path_len: usize = 0,
     last_step_ms: u64 = 0,
 
     pub fn init(
@@ -165,7 +168,7 @@ pub const PuppetRuntime = struct {
             .seed = @truncate(seed ^ 0xA5A55A5A),
         });
 
-        return .{
+        var out: PuppetRuntime = .{
             .gpa = gpa,
             .settings = settings,
             .acp_engine = .{
@@ -179,8 +182,25 @@ pub const PuppetRuntime = struct {
                 desktop.frame_pacer.Config.fromSettings(settings.performance),
                 now_ms,
             ),
+            .active_model_kind = settings.model.kind,
             .last_step_ms = now_ms,
         };
+        out.setActiveModel(settings.model.kind, settings.model.modelPath());
+        return out;
+    }
+
+    pub fn activeModelPath(self: *const PuppetRuntime) []const u8 {
+        const len = @min(self.active_model_path_len, self.active_model_path_buf.len);
+        return self.active_model_path_buf[0..len];
+    }
+
+    fn setActiveModel(self: *PuppetRuntime, kind: core.avatar.AvatarModelType, path: []const u8) void {
+        self.active_model_kind = kind;
+        const len = @min(path.len, self.active_model_path_buf.len);
+        if (len > 0) {
+            @memcpy(self.active_model_path_buf[0..len], path[0..len]);
+        }
+        self.active_model_path_len = len;
     }
 
     pub fn deinit(self: *PuppetRuntime) void {
@@ -206,7 +226,9 @@ pub const PuppetRuntime = struct {
         self.live2d_avatar.applySettings(&clean);
         self.magic.switchProfile(clean.motion.magic_profile);
         self.magic.playing = clean.motion.magic_enabled;
-        self.vrm_avatar.camera.distance = core.avatar.clampRange(clean.model.camera_distance, 0.25, 10.0);
+        if (self.vrm_avatar.asset == null) {
+            self.vrm_avatar.camera.distance = core.avatar.clampRange(clean.model.camera_distance, 0.25, 10.0);
+        }
         self.vrm_avatar.camera.fov_deg = core.avatar.clampRange(clean.model.camera_fov_deg, 10.0, 120.0);
         self.vrm_avatar.view_control.set(.camera_distance, self.vrm_avatar.camera.distance);
         self.vrm_avatar.view_control.set(.camera_fov, self.vrm_avatar.camera.fov_deg);
@@ -225,48 +247,55 @@ pub const PuppetRuntime = struct {
 
     pub fn loadModelFile(self: *PuppetRuntime, io: std.Io, path: []const u8) !void {
         if (endsWithIgnoreCase(path, ".vrm") or endsWithIgnoreCase(path, ".glb")) {
-            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(64 * 1024 * 1024));
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(128 * 1024 * 1024));
             defer self.gpa.free(bytes);
             try self.vrm_avatar.loadGlb(bytes);
             self.settings.model.kind = .vrm;
+            self.settings.model.setModelPath(path);
+            self.setActiveModel(.vrm, path);
         } else {
+            self.ensureCubismLoaded(io, null);
             try self.live2d_avatar.loadModelFromFile(io, path);
             self.settings.model.kind = .live2d;
+            self.settings.model.setModelPath(path);
+            self.setActiveModel(.live2d, path);
         }
-        self.settings.model.setModelPath(path);
     }
 
     pub fn live2dScene(self: *const PuppetRuntime) ?live2d.RenderScene {
-        if (self.settings.model.kind != .live2d) return null;
+        if (self.active_model_kind != .live2d) return null;
         if (self.live2d_avatar.cubism_model == null) return null;
         if (self.live2d_avatar.textures.items.len == 0) return null;
         return self.live2d_avatar.renderScene();
     }
 
     pub fn hasRenderableScene(self: *const PuppetRuntime) bool {
-        return self.live2dScene() != null;
+        return switch (self.active_model_kind) {
+            .live2d => self.live2dScene() != null,
+            .vrm => self.vrm_avatar.asset != null,
+        };
     }
 
     pub fn onPointerDown(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
-        if (self.settings.model.kind == .live2d) {
+        if (self.active_model_kind == .live2d) {
             self.live2d_avatar.onPointerDown(px, py, at_ms);
         }
     }
 
     pub fn onPointerMove(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
-        if (self.settings.model.kind == .live2d) {
+        if (self.active_model_kind == .live2d) {
             _ = self.live2d_avatar.onPointerMove(px, py, at_ms);
         }
     }
 
     pub fn onPointerUp(self: *PuppetRuntime, px: f32, py: f32, at_ms: f64) void {
-        if (self.settings.model.kind == .live2d) {
+        if (self.active_model_kind == .live2d) {
             _ = self.live2d_avatar.onPointerUp(px, py, at_ms);
         }
     }
 
     pub fn onPointerCancel(self: *PuppetRuntime) void {
-        if (self.settings.model.kind == .live2d) {
+        if (self.active_model_kind == .live2d) {
             self.live2d_avatar.onPointerCancel();
         }
     }
@@ -295,8 +324,7 @@ pub const PuppetRuntime = struct {
         const hiyori_path = resolveDefaultLive2dModelPath(self.gpa, io, environ_map) orelse return error.DefaultHiyoriNotFound;
         defer self.gpa.free(hiyori_path);
         try self.live2d_avatar.loadModelFromFile(io, hiyori_path);
-        self.settings.model.kind = .live2d;
-        self.settings.model.setModelPath(hiyori_path);
+        self.setActiveModel(.live2d, hiyori_path);
     }
 
     pub fn loadModelWithFallback(
@@ -375,12 +403,12 @@ pub const PuppetRuntime = struct {
             .speech_active = speaking,
         };
 
-        var pose = switch (self.settings.model.kind) {
+        var pose = switch (self.active_model_kind) {
             .live2d => (try self.live2d_avatar.step(frame_in)).pose,
             .vrm => try self.vrm_avatar.step(frame_in),
         };
 
-        if (self.settings.motion.magic_enabled and self.settings.model.kind == .live2d) {
+        if (self.settings.motion.magic_enabled and self.active_model_kind == .live2d) {
             var magic_pose: core.avatar.AvatarPoseOutput = .{};
             self.magic.stepAvatarFrame(frame_in, if (speaking) 0.9 else 0.0, &magic_pose);
             pose.head_x = core.avatar.clampRange(pose.head_x * 0.55 + magic_pose.head_x * 0.45, -30.0, 30.0);
@@ -470,10 +498,38 @@ test "PuppetRuntime loadModelWithFallback defaults to Hiyori and recovers on bro
             };
 
             const out_default = rt.loadModelWithFallback(io, null, null);
+            try std.testing.expectEqualStrings("", rt.settings.model.modelPath());
+
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const vrm_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/sample.vrm", .{tmp.sub_path});
+            defer gpa.free(vrm_path);
+            const json_chunk = "{\"asset\":{\"version\":\"2.0\"}} ";
+            var glb: std.ArrayList(u8) = .empty;
+            defer glb.deinit(gpa);
+            try glb.appendSlice(gpa, "glTF");
+            var hdr_nums: [4]u8 = undefined;
+            std.mem.writeInt(u32, &hdr_nums, 2, .little);
+            try glb.appendSlice(gpa, &hdr_nums);
+            std.mem.writeInt(u32, &hdr_nums, @intCast(12 + 8 + json_chunk.len), .little);
+            try glb.appendSlice(gpa, &hdr_nums);
+            std.mem.writeInt(u32, &hdr_nums, @intCast(json_chunk.len), .little);
+            try glb.appendSlice(gpa, &hdr_nums);
+            std.mem.writeInt(u32, &hdr_nums, 0x4E4F534A, .little);
+            try glb.appendSlice(gpa, &hdr_nums);
+            try glb.appendSlice(gpa, json_chunk);
+            try tmp.dir.writeFile(io, .{ .sub_path = "sample.vrm", .data = glb.items });
+
+            const out_vrm = rt.loadModelWithFallback(io, null, vrm_path);
+            try std.testing.expectEqual(LoadOutcome.loaded_requested, out_vrm);
+            try std.testing.expectEqual(core.avatar.AvatarModelType.vrm, rt.active_model_kind);
+            try std.testing.expect(rt.hasRenderableScene());
+
             const out_broken = rt.loadModelWithFallback(io, null, "/nonexistent/broken.model3.json");
             if (has_hiyori and has_core) {
                 try std.testing.expectEqual(LoadOutcome.loaded_default_hiyori, out_default);
                 try std.testing.expectEqual(LoadOutcome.fallback_hiyori, out_broken);
+                try std.testing.expectEqual(core.avatar.AvatarModelType.live2d, rt.active_model_kind);
                 try std.testing.expect(rt.hasRenderableScene());
             } else {
                 try std.testing.expectEqual(LoadOutcome.fallback_procedural, out_default);

@@ -17,7 +17,7 @@ pub const AcpProtocolPreference = enum {
     v2,
 };
 
-pub const path_capacity: usize = 256;
+pub const path_capacity: usize = 512;
 pub const host_capacity: usize = 64;
 
 fn copyBoundedString(comptime cap: usize, buf: *[cap]u8, out_len: *usize, value: []const u8) void {
@@ -898,6 +898,79 @@ fn lessThanConfigFileInfo(_: void, a: ConfigFileInfo, b: ConfigFileInfo) bool {
     return std.mem.order(u8, a.rel_path, b.rel_path) == .lt;
 }
 
+pub fn purgeLegacyJsonConfigs(gpa: std.mem.Allocator, io: std.Io, config_dir: []const u8) void {
+    const cwd = std.Io.Dir.cwd();
+    const legacy_names = [_][]const u8{ "settings.json", "config.json" };
+    for (legacy_names) |name| {
+        if (std.fmt.allocPrint(gpa, "{s}/{s}", .{ config_dir, name })) |legacy_path| {
+            defer gpa.free(legacy_path);
+            cwd.deleteFile(io, legacy_path) catch {};
+        } else |_| {}
+    }
+}
+
+fn hashFileIntoWyhash(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    hasher: *std.hash.Wyhash,
+    config_dir: []const u8,
+    rel_path: []const u8,
+) void {
+    hasher.update(rel_path);
+    hasher.update("\x00");
+    const full_path = std.fmt.allocPrint(gpa, "{s}/{s}", .{ config_dir, rel_path }) catch return;
+    defer gpa.free(full_path);
+    if (std.Io.Dir.cwd().readFileAlloc(io, full_path, gpa, .limited(256 * 1024))) |bytes| {
+        defer gpa.free(bytes);
+        hasher.update(bytes);
+    } else |_| {
+        hasher.update("<missing>");
+    }
+    hasher.update("\xff");
+}
+
+pub fn computeConfigDirFingerprint(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    config_dir: []const u8,
+    loaded: *const LoadedConfigSet,
+) u64 {
+    var hasher = std.hash.Wyhash.init(0x5055_5050_4554_4346);
+    hashFileIntoWyhash(gpa, io, &hasher, config_dir, primary_file_name);
+    for (loaded.includes) |inc_rel| {
+        hashFileIntoWyhash(gpa, io, &hasher, config_dir, inc_rel);
+    }
+
+    if (std.fmt.allocPrint(gpa, "{s}/{s}", .{ config_dir, dropin_dir_name })) |dropin_dir_path| {
+        defer gpa.free(dropin_dir_path);
+        if (std.Io.Dir.cwd().openDir(io, dropin_dir_path, .{ .iterate = true })) |opened_dir| {
+            var dir = opened_dir;
+            defer dir.close(io);
+
+            var dropin_files: std.ArrayList([]u8) = .empty;
+            defer freeStringList(gpa, &dropin_files);
+
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".toml")) continue;
+                const rel = std.fmt.allocPrint(gpa, "{s}/{s}", .{ dropin_dir_name, entry.name }) catch continue;
+                if (validateRelativeTomlPath(rel)) |_| {
+                    dropin_files.append(gpa, rel) catch gpa.free(rel);
+                } else |_| {
+                    gpa.free(rel);
+                }
+            }
+            std.mem.sort([]u8, dropin_files.items, {}, lessThanSlice);
+            for (dropin_files.items) |rel| {
+                hashFileIntoWyhash(gpa, io, &hasher, config_dir, rel);
+            }
+        } else |_| {}
+    } else |_| {}
+
+    return hasher.final();
+}
+
 pub fn loadConfigSetFromDir(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -910,6 +983,7 @@ pub fn loadConfigSetFromDir(
     if (bootstrap_if_missing) {
         try cwd.createDirPath(io, config_dir);
     }
+    purgeLegacyJsonConfigs(gpa, io, config_dir);
 
     var settings: AppSettings = .default();
     var includes: std.ArrayList([]u8) = .empty;
@@ -1331,11 +1405,18 @@ test "config file set bootstraps config.toml, merges includes and sorted conf.d 
             const cfg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/puppet", .{tmp.sub_path});
             defer gpa.free(cfg_dir);
 
+            try tmp.dir.createDirPath(io, "puppet");
+            try tmp.dir.writeFile(io, .{ .sub_path = "puppet/settings.json", .data = "{}" });
+            try tmp.dir.writeFile(io, .{ .sub_path = "puppet/config.json", .data = "{}" });
+
             var diag: toml.Diagnostic = .{};
             var boot = try loadConfigSetFromDir(gpa, io, cfg_dir, true, &diag);
             defer boot.deinit(gpa);
             try std.testing.expectEqual(@as(usize, 1), boot.loaded_files.len);
             try std.testing.expectEqualStrings("config.toml", boot.loaded_files[0]);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "puppet/settings.json", .{}));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "puppet/config.json", .{}));
+            const fp0 = computeConfigDirFingerprint(gpa, io, cfg_dir, &boot);
 
             var after_extra = try writeConfigFileValidated(
                 gpa,
@@ -1401,6 +1482,8 @@ test "config file set bootstraps config.toml, merges includes and sorted conf.d 
             var after_del = try deleteConfigFile(gpa, io, cfg_dir, "conf.d/20-second.toml", &diag);
             defer after_del.deinit(gpa);
             try std.testing.expectEqual(@as(u32, 720), after_del.settings.window.width);
+            const fp1 = computeConfigDirFingerprint(gpa, io, cfg_dir, &after_del);
+            try std.testing.expect(fp0 != fp1);
         }
     }.property, .{ .trials = 8 });
 }

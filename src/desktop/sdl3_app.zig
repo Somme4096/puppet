@@ -742,6 +742,7 @@ pub const DesktopApp = struct {
     pointer_events: std.ArrayList(AvatarPointerEvent) = .empty,
     avatar_pointer_down: bool = false,
     settings_changed: bool = false,
+    force_render: bool = true,
     last_step_ms: u64 = 0,
     config: RunnerConfig,
 
@@ -991,6 +992,10 @@ pub const DesktopApp = struct {
         self.uploaded_texture_generation = scene.texture_generation;
     }
 
+    pub fn requestImmediateRender(self: *DesktopApp) void {
+        self.force_render = true;
+    }
+
     pub fn step(
         self: *DesktopApp,
         pose: core.avatar.AvatarPoseOutput,
@@ -999,7 +1004,7 @@ pub const DesktopApp = struct {
         mesh: ?MeshSlice,
     ) !bool {
         const start_ms = self.lib.syms.SDL_GetTicks();
-        const sleep_ms = self.pacer.nextSleepMs(start_ms);
+        const sleep_ms = if (self.force_render) 0 else self.pacer.nextSleepMs(start_ms);
 
         var ev: abi.SDL_Event = undefined;
         if (sleep_ms > 0) {
@@ -1013,12 +1018,20 @@ pub const DesktopApp = struct {
 
         if (!self.running) return false;
 
+        const live_flags = self.lib.syms.SDL_GetWindowFlags(self.avatar_window);
+        self.pacer.setWindowState(
+            (live_flags & abi.SDL_WINDOW_MINIMIZED) != 0,
+            (live_flags & abi.SDL_WINDOW_OCCLUDED) != 0,
+            self.pacer.fullscreen_app_active,
+        );
+
         const now_ms = self.lib.syms.SDL_GetTicks();
         self.last_step_ms = now_ms;
 
         self.updateCursorGaze(now_ms);
 
-        if (self.pacer.shouldRender(now_ms)) {
+        if (self.force_render or self.pacer.shouldRender(now_ms)) {
+            self.force_render = false;
             const active_emotion = self.preview_emotion orelse emotion;
             try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh);
             self.pacer.recordFrame(now_ms);
@@ -1084,6 +1097,7 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_WINDOW_RESTORED, abi.SDL_EVENT_WINDOW_SHOWN, abi.SDL_EVENT_WINDOW_EXPOSED => {
                 if (ev.window.windowID == self.avatar_window_id) {
                     self.pacer.setWindowState(false, false, self.pacer.fullscreen_app_active);
+                    self.force_render = true;
                 }
                 self.pacer.markActivity(now_ms);
             },
@@ -1142,6 +1156,7 @@ pub const DesktopApp = struct {
                         self.last_applied_win_h = self.settings.window.height;
                         self.hit_state.width = @floatFromInt(self.settings.window.width);
                         self.hit_state.height = @floatFromInt(self.settings.window.height);
+                        self.force_render = true;
                     }
                 }
                 self.pacer.markActivity(now_ms);
@@ -1448,6 +1463,7 @@ pub const DesktopApp = struct {
             self.last_applied_win_w = self.settings.window.width;
             self.last_applied_win_h = self.settings.window.height;
         }
+        self.force_render = true;
     }
 };
 

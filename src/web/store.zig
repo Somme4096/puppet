@@ -65,6 +65,7 @@ pub const ConfigStore = struct {
     config_dir: []u8,
     primary_file: []u8,
     loaded: core.settings.LoadedConfigSet,
+    disk_fingerprint: u64 = 0,
     revision: u64 = 1,
     acp_inbox: ?*acp.AcpInbox = null,
     pending_settings_sync: bool = false,
@@ -119,7 +120,41 @@ pub const ConfigStore = struct {
             .window_height = loaded.settings.window.height,
         };
         copyFixedPath(&store.model_path_buf, &store.model_path_len, loaded.settings.model.modelPath());
+        store.refreshFingerprintUnlocked(io);
         return store;
+    }
+
+    fn refreshFingerprintUnlocked(self: *ConfigStore, io: std.Io) void {
+        self.disk_fingerprint = core.settings.computeConfigDirFingerprint(
+            self.gpa,
+            io,
+            self.config_dir,
+            &self.loaded,
+        );
+    }
+
+    pub fn pollDiskChanges(self: *ConfigStore, io: std.Io) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const fp = core.settings.computeConfigDirFingerprint(
+            self.gpa,
+            io,
+            self.config_dir,
+            &self.loaded,
+        );
+        if (fp == self.disk_fingerprint) return false;
+
+        if (core.settings.loadConfigSetFromDir(self.gpa, io, self.config_dir, false, null)) |next_loaded| {
+            self.loaded.deinit(self.gpa);
+            self.loaded = next_loaded;
+            self.refreshFingerprintUnlocked(io);
+            self.revision += 1;
+            self.pending_settings_sync = true;
+            return true;
+        } else |_| {
+            return false;
+        }
     }
 
     pub fn deinit(self: *ConfigStore) void {
@@ -281,6 +316,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -303,6 +339,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -324,6 +361,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -367,6 +405,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -390,6 +429,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -408,6 +448,7 @@ pub const ConfigStore = struct {
         if (core.settings.savePrimarySettingsToDir(self.gpa, io, self.config_dir, &next, true, null)) |reloaded| {
             self.loaded.deinit(self.gpa);
             self.loaded = reloaded;
+            self.refreshFingerprintUnlocked(io);
         } else |_| {
             self.loaded.settings = next;
         }
@@ -444,6 +485,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = next_loaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_reset_view = true;
         self.pending_settings_sync = true;
@@ -547,6 +589,7 @@ pub const ConfigStore = struct {
         );
         self.loaded.deinit(self.gpa);
         self.loaded = reloaded;
+        self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
     }
@@ -759,6 +802,15 @@ test "ConfigStore persists TOML file-set edits, structured patches, runtime acti
                 "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}\n",
             );
             try std.testing.expectEqual(@as(usize, 1), count);
+
+            try std.testing.expect(!store.pollDiskChanges(io));
+            try tmp.dir.writeFile(
+                io,
+                .{ .sub_path = "puppet/conf.d/90-external.toml", .data = "[model]\nscale = 2.25\n" },
+            );
+            try std.testing.expect(store.pollDiskChanges(io));
+            const disk_actions = store.takePendingActions(io);
+            try std.testing.expectApproxEqAbs(@as(f32, 2.25), disk_actions.settings.?.model.scale, 1e-3);
         }
     }.property, .{ .trials = 8 });
 }
