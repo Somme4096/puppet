@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     const prop_mod = b.addModule("prop", .{
         .root_source_file = b.path("src/prop.zig"),
         .target = target,
+        .optimize = optimize,
     });
 
     const toml_dep = b.dependency("toml", .{
@@ -23,6 +24,7 @@ pub fn build(b: *std.Build) void {
     const core_mod = b.addModule("core", .{
         .root_source_file = b.path("src/core/mod.zig"),
         .target = target,
+        .optimize = optimize,
         .imports = &.{
             .{ .name = "prop", .module = prop_mod },
             .{ .name = "toml", .module = toml_mod },
@@ -32,6 +34,7 @@ pub fn build(b: *std.Build) void {
     const mod = b.addModule("puppet", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{ .name = "prop", .module = prop_mod },

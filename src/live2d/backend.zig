@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
@@ -8,6 +9,16 @@ const model_json = @import("model_json.zig");
 const cubism_dyn = @import("cubism_dyn.zig");
 const png = @import("png.zig");
 const physics = @import("physics.zig");
+
+extern "c" fn malloc_trim(pad: usize) c_int;
+
+pub const default_max_texture_dim: u32 = 2048;
+
+pub fn trimProcessHeap() void {
+    if (comptime builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu()) {
+        _ = malloc_trim(0);
+    }
+}
 
 pub const Vec2 = cubism_dyn.CsmVector2;
 
@@ -165,6 +176,7 @@ pub const Live2dAvatar = struct {
 
     textures: std.ArrayList(png.RgbaImage) = .empty,
     texture_generation: u64 = 0,
+    max_texture_dim: u32 = default_max_texture_dim,
     all_drawables: std.ArrayList(DrawableMesh) = .empty,
     drawables: std.ArrayList(DrawableMesh) = .empty,
     last_pose: core.avatar.AvatarPoseOutput = .{},
@@ -217,6 +229,22 @@ pub const Live2dAvatar = struct {
             img.deinit(self.gpa);
         }
         self.textures.clearRetainingCapacity();
+    }
+
+    pub fn hasCpuTexturePixels(self: *const Live2dAvatar) bool {
+        for (self.textures.items) |img| {
+            if (img.pixels.len > 0) return true;
+        }
+        return false;
+    }
+
+    pub fn releaseTexturePixels(self: *Live2dAvatar) void {
+        for (self.textures.items) |*img| {
+            if (img.pixels.len > 0) {
+                self.gpa.free(img.pixels);
+                img.pixels = &.{};
+            }
+        }
     }
 
     pub fn applySettings(self: *Live2dAvatar, settings: *const core.settings.AppSettings) void {
@@ -403,18 +431,16 @@ pub const Live2dAvatar = struct {
             } else |_| {}
         }
 
-        var next_textures: std.ArrayList(png.RgbaImage) = .empty;
+        var next_textures = try loadTexturesParallel(
+            self.gpa,
+            io,
+            model3_path,
+            doc.textures.items,
+            self.max_texture_dim,
+        );
         errdefer {
             for (next_textures.items) |*img| img.deinit(self.gpa);
             next_textures.deinit(self.gpa);
-        }
-        for (doc.textures.items) |tex_ref| {
-            const tex_path = try model_json.resolveSiblingPath(self.gpa, model3_path, tex_ref);
-            defer self.gpa.free(tex_path);
-            const tex_bytes = try cwd.readFileAlloc(io, tex_path, self.gpa, .limited(64 * 1024 * 1024));
-            defer self.gpa.free(tex_bytes);
-            const decoded = try png.decodeRgba(self.gpa, tex_bytes, true);
-            try next_textures.append(self.gpa, decoded);
         }
 
         self.clearTextures();
@@ -858,6 +884,100 @@ pub const Live2dAvatar = struct {
     }
 };
 
+const TextureDecodeSlot = struct {
+    path: []u8,
+    image: ?png.RgbaImage = null,
+    err: ?anyerror = null,
+};
+
+const TextureDecodeContext = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    max_dim: u32,
+    slots: []TextureDecodeSlot,
+    next_index: std.atomic.Value(usize) = .init(0),
+
+    fn runWorker(self: *TextureDecodeContext) void {
+        const cwd = std.Io.Dir.cwd();
+        while (true) {
+            const idx = self.next_index.fetchAdd(1, .acq_rel);
+            if (idx >= self.slots.len) break;
+            const slot = &self.slots[idx];
+            const tex_bytes = cwd.readFileAlloc(self.io, slot.path, self.gpa, .limited(64 * 1024 * 1024)) catch |err| {
+                slot.err = err;
+                continue;
+            };
+            defer self.gpa.free(tex_bytes);
+            slot.image = png.decodeRgbaMaxDim(self.gpa, tex_bytes, true, self.max_dim) catch |err| {
+                slot.err = err;
+                continue;
+            };
+        }
+    }
+};
+
+fn loadTexturesParallel(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    model3_path: []const u8,
+    tex_refs: []const []u8,
+    max_dim: u32,
+) !std.ArrayList(png.RgbaImage) {
+    var out: std.ArrayList(png.RgbaImage) = .empty;
+    errdefer {
+        for (out.items) |*img| img.deinit(gpa);
+        out.deinit(gpa);
+    }
+    if (tex_refs.len == 0) return out;
+
+    const slots = try gpa.alloc(TextureDecodeSlot, tex_refs.len);
+    var paths_built: usize = 0;
+    defer {
+        for (slots[0..paths_built]) |*slot| {
+            gpa.free(slot.path);
+            if (slot.image) |*img| img.deinit(gpa);
+        }
+        gpa.free(slots);
+    }
+
+    for (tex_refs, 0..) |tex_ref, i| {
+        slots[i] = .{
+            .path = try model_json.resolveSiblingPath(gpa, model3_path, tex_ref),
+        };
+        paths_built = i + 1;
+    }
+
+    var ctx: TextureDecodeContext = .{
+        .gpa = gpa,
+        .io = io,
+        .max_dim = max_dim,
+        .slots = slots,
+    };
+
+    const extra_workers = @min(tex_refs.len - 1, 3);
+    var threads: [3]?std.Thread = .{ null, null, null };
+    for (0..extra_workers) |wi| {
+        threads[wi] = std.Thread.spawn(.{}, TextureDecodeContext.runWorker, .{&ctx}) catch null;
+    }
+    ctx.runWorker();
+    for (threads) |th_opt| {
+        if (th_opt) |th| th.join();
+    }
+
+    for (slots) |slot| {
+        if (slot.err) |e| return e;
+    }
+
+    try out.ensureTotalCapacity(gpa, slots.len);
+    for (slots) |*slot| {
+        if (slot.image) |img| {
+            out.appendAssumeCapacity(img);
+            slot.image = null;
+        }
+    }
+    return out;
+}
+
 fn selectIdleMotionRef(motions: []const model_json.Model3MotionRef) ?model_json.Model3MotionRef {
     for (motions) |m| {
         if (std.ascii.eqlIgnoreCase(m.group, "Idle")) return m;
@@ -1108,4 +1228,33 @@ test "Live2dAvatar loads Hiyori multi-motions and physics, triggers TapBody, and
             }
         }
     }.property, .{ .trials = 1 });
+}
+
+test "Live2dAvatar releaseTexturePixels frees CPU pixel storage while preserving texture slots and metadata" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            var avatar = Live2dAvatar.init(gpa, smith.value(u64));
+            defer avatar.deinit();
+
+            const count = smith.valueRangeAtMost(u8, 1, 4);
+            for (0..count) |i| {
+                const w: u32 = smith.valueRangeAtMost(u32, 2, 16);
+                const h: u32 = smith.valueRangeAtMost(u32, 2, 16);
+                const px = try gpa.alloc(u8, @as(usize, w) * @as(usize, h) * 4);
+                @memset(px, @truncate(i));
+                try avatar.textures.append(gpa, .{ .width = w, .height = h, .pixels = px });
+            }
+            avatar.texture_generation = 1;
+            try std.testing.expect(avatar.hasCpuTexturePixels());
+
+            avatar.releaseTexturePixels();
+            try std.testing.expect(!avatar.hasCpuTexturePixels());
+            try std.testing.expectEqual(@as(usize, count), avatar.textures.items.len);
+            for (avatar.textures.items) |img| {
+                try std.testing.expect(img.width >= 2 and img.height >= 2);
+                try std.testing.expectEqual(@as(usize, 0), img.pixels.len);
+            }
+        }
+    }.property, .{});
 }

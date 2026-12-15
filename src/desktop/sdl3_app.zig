@@ -31,8 +31,9 @@ pub const GpuProbeInfo = struct {
 };
 
 pub const RunnerConfig = struct {
-    enable_gpu_probe: bool = true,
+    enable_gpu_probe: bool = false,
     auto_size_window: bool = true,
+    start_hidden: bool = false,
     sdl_path: ?[]const u8 = null,
     window_title: [:0]const u8 = "Puppet",
 };
@@ -632,28 +633,130 @@ pub fn computeCursorGazeFromStage(
     };
 }
 
-pub fn projectLive2dDrawable(
-    gpa: std.mem.Allocator,
-    drawable: live2d.DrawableMesh,
-    canvas: live2d.cubism_dyn.CanvasInfo,
-    render_w: f32,
-    render_h: f32,
-    model_cfg: core.settings.ModelSettings,
-    opacity_scale: f32,
-    verts: *std.ArrayList(abi.SDL_Vertex),
-    indices: *std.ArrayList(c_int),
-    bounds_pts: ?*std.ArrayList([2]f32),
-) !void {
-    verts.clearRetainingCapacity();
-    indices.clearRetainingCapacity();
+pub const ScreenBox = struct {
+    x: c_int,
+    y: c_int,
+    w: c_int,
+    h: c_int,
+};
 
-    const tf = computeLive2dStageTransform(canvas, render_w, render_h, model_cfg);
+const BoundsAccum = struct {
+    min_x: f32 = std.math.inf(f32),
+    min_y: f32 = std.math.inf(f32),
+    max_x: f32 = -std.math.inf(f32),
+    max_y: f32 = -std.math.inf(f32),
+    valid: bool = false,
+
+    fn include(self: *BoundsAccum, x: f32, y: f32) void {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return;
+        self.min_x = @min(self.min_x, x);
+        self.min_y = @min(self.min_y, y);
+        self.max_x = @max(self.max_x, x);
+        self.max_y = @max(self.max_y, y);
+        self.valid = true;
+    }
+
+    fn toBoundingBox(self: BoundsAccum, scale_x: f32, scale_y: f32, pad: f32, win_w: f32, win_h: f32) frame_pacer.BoundingBox {
+        if (!self.valid or win_w <= 0.0 or win_h <= 0.0) return .{};
+        const min_x = core.avatar.clampRange(self.min_x * scale_x - pad, 0.0, win_w);
+        const min_y = core.avatar.clampRange(self.min_y * scale_y - pad, 0.0, win_h);
+        const max_x = core.avatar.clampRange(self.max_x * scale_x + pad, min_x, win_w);
+        const max_y = core.avatar.clampRange(self.max_y * scale_y + pad, min_y, win_h);
+        return .{
+            .min_x = min_x,
+            .min_y = min_y,
+            .max_x = max_x,
+            .max_y = max_y,
+            .valid = true,
+        };
+    }
+};
+
+fn canvasOriginShift(canvas: live2d.cubism_dyn.CanvasInfo) struct { x: f32, y: f32 } {
     const cw = if (std.math.isFinite(canvas.width) and canvas.width > 0.0) canvas.width else 1.0;
     const ch = if (std.math.isFinite(canvas.height) and canvas.height > 0.0) canvas.height else 1.4;
     const ox = if (std.math.isFinite(canvas.origin_x)) canvas.origin_x else cw * 0.5;
     const oy = if (std.math.isFinite(canvas.origin_y)) canvas.origin_y else ch * 0.5;
-    const origin_shift_x = ox - cw * 0.5;
-    const origin_shift_y = oy - ch * 0.5;
+    return .{ .x = ox - cw * 0.5, .y = oy - ch * 0.5 };
+}
+
+pub fn computeDrawableScreenBox(
+    drawable: live2d.DrawableMesh,
+    tf: Live2dStageTransform,
+    canvas: live2d.cubism_dyn.CanvasInfo,
+    out_w: c_int,
+    out_h: c_int,
+) ?ScreenBox {
+    if (out_w <= 0 or out_h <= 0) return null;
+    const vert_count = @min(drawable.positions.len, drawable.uvs.len);
+    if (vert_count == 0 or drawable.indices.len < 3) return null;
+
+    const shift = canvasOriginShift(canvas);
+    var min_x: f32 = std.math.inf(f32);
+    var min_y: f32 = std.math.inf(f32);
+    var max_x: f32 = -std.math.inf(f32);
+    var max_y: f32 = -std.math.inf(f32);
+    var any = false;
+
+    for (0..vert_count) |i| {
+        const p = drawable.positions[i];
+        const px = if (std.math.isFinite(p.x)) p.x else 0.0;
+        const py = if (std.math.isFinite(p.y)) p.y else 0.0;
+        const sx = tf.anchor_x + (px + shift.x) * tf.scale_px_per_unit;
+        const sy = tf.anchor_y - (py - shift.y) * tf.scale_px_per_unit;
+        if (!std.math.isFinite(sx) or !std.math.isFinite(sy)) continue;
+        min_x = @min(min_x, sx);
+        min_y = @min(min_y, sy);
+        max_x = @max(max_x, sx);
+        max_y = @max(max_y, sy);
+        any = true;
+    }
+    if (!any) return null;
+
+    const out_wf: f32 = @floatFromInt(out_w);
+    const out_hf: f32 = @floatFromInt(out_h);
+    const x0_f = core.avatar.clampRange(@floor(min_x) - 2.0, 0.0, out_wf);
+    const y0_f = core.avatar.clampRange(@floor(min_y) - 2.0, 0.0, out_hf);
+    const x1_f = core.avatar.clampRange(@ceil(max_x) + 2.0, 0.0, out_wf);
+    const y1_f = core.avatar.clampRange(@ceil(max_y) + 2.0, 0.0, out_hf);
+    const x0: c_int = @intFromFloat(x0_f);
+    const y0: c_int = @intFromFloat(y0_f);
+    const x1: c_int = @intFromFloat(x1_f);
+    const y1: c_int = @intFromFloat(y1_f);
+    if (x1 <= x0 or y1 <= y0) return null;
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+pub fn computeMaskedTargetSize(req_w: c_int, req_h: c_int, out_w: c_int, out_h: c_int) struct { w: c_int, h: c_int } {
+    if (req_w <= 0 or req_h <= 0 or out_w <= 0 or out_h <= 0) {
+        return .{ .w = 0, .h = 0 };
+    }
+    const pad_w = @min(out_w, req_w + 64);
+    const pad_h = @min(out_h, req_h + 64);
+    const aligned_w = @min(out_w, ((pad_w + 63) & ~@as(c_int, 63)));
+    const aligned_h = @min(out_h, ((pad_h + 63) & ~@as(c_int, 63)));
+    return .{
+        .w = @max(req_w, aligned_w),
+        .h = @max(req_h, aligned_h),
+    };
+}
+
+fn projectLive2dDrawableWithTransform(
+    gpa: std.mem.Allocator,
+    drawable: live2d.DrawableMesh,
+    tf: Live2dStageTransform,
+    origin_shift_x: f32,
+    origin_shift_y: f32,
+    opacity_scale: f32,
+    offset_x: f32,
+    offset_y: f32,
+    verts: *std.ArrayList(abi.SDL_Vertex),
+    indices: *std.ArrayList(c_int),
+    bounds_pts: ?*std.ArrayList([2]f32),
+    bounds_accum: ?*BoundsAccum,
+) !void {
+    verts.clearRetainingCapacity();
+    indices.clearRetainingCapacity();
 
     const vert_count = @min(drawable.positions.len, drawable.uvs.len);
     if (vert_count == 0 or drawable.indices.len < 3) return;
@@ -680,13 +783,16 @@ pub fn projectLive2dDrawable(
 
         const sx = tf.anchor_x + (px + origin_shift_x) * tf.scale_px_per_unit;
         const sy = tf.anchor_y - (py - origin_shift_y) * tf.scale_px_per_unit;
-        try verts.append(gpa, .{
-            .position = .{ .x = sx, .y = sy },
+        verts.appendAssumeCapacity(.{
+            .position = .{ .x = sx + offset_x, .y = sy + offset_y },
             .color = color,
             .tex_coord = .{ .x = tu, .y = tv },
         });
         if (bounds_pts) |bp| {
             try bp.append(gpa, .{ sx, sy });
+        }
+        if (bounds_accum) |acc| {
+            acc.include(sx, sy);
         }
     }
 
@@ -698,11 +804,41 @@ pub fn projectLive2dDrawable(
         const idx1 = drawable.indices[ti + 1];
         const idx2 = drawable.indices[ti + 2];
         if (idx0 < vert_count and idx1 < vert_count and idx2 < vert_count) {
-            try indices.append(gpa, @intCast(idx0));
-            try indices.append(gpa, @intCast(idx1));
-            try indices.append(gpa, @intCast(idx2));
+            indices.appendAssumeCapacity(@intCast(idx0));
+            indices.appendAssumeCapacity(@intCast(idx1));
+            indices.appendAssumeCapacity(@intCast(idx2));
         }
     }
+}
+
+pub fn projectLive2dDrawable(
+    gpa: std.mem.Allocator,
+    drawable: live2d.DrawableMesh,
+    canvas: live2d.cubism_dyn.CanvasInfo,
+    render_w: f32,
+    render_h: f32,
+    model_cfg: core.settings.ModelSettings,
+    opacity_scale: f32,
+    verts: *std.ArrayList(abi.SDL_Vertex),
+    indices: *std.ArrayList(c_int),
+    bounds_pts: ?*std.ArrayList([2]f32),
+) !void {
+    const tf = computeLive2dStageTransform(canvas, render_w, render_h, model_cfg);
+    const shift = canvasOriginShift(canvas);
+    try projectLive2dDrawableWithTransform(
+        gpa,
+        drawable,
+        tf,
+        shift.x,
+        shift.y,
+        opacity_scale,
+        0.0,
+        0.0,
+        verts,
+        indices,
+        bounds_pts,
+        null,
+    );
 }
 
 pub const DesktopApp = struct {
@@ -793,7 +929,8 @@ pub const DesktopApp = struct {
         settings.window.width = sized.w;
         settings.window.height = sized.h;
 
-        const win_flags = buildAvatarWindowFlagsForDriver(settings.window, is_wayland);
+        var win_flags = buildAvatarWindowFlagsForDriver(settings.window, is_wayland);
+        if (config.start_hidden) win_flags |= abi.SDL_WINDOW_HIDDEN;
         const win = lib.syms.SDL_CreateWindow(
             config.window_title,
             @intCast(settings.window.width),
@@ -929,10 +1066,25 @@ pub const DesktopApp = struct {
         self.target_h = 0;
     }
 
-    fn ensureOffscreenTargets(self: *DesktopApp, w: c_int, h: c_int) bool {
-        if (w <= 0 or h <= 0) return false;
-        if (self.mask_target != null and self.layer_target != null and self.target_w == w and self.target_h == h) {
+    fn ensureOffscreenTargets(self: *DesktopApp, req_w: c_int, req_h: c_int, out_w: c_int, out_h: c_int) bool {
+        if (req_w <= 0 or req_h <= 0 or out_w <= 0 or out_h <= 0) {
+            self.destroyOffscreenTargets();
+            return false;
+        }
+        const need_w = @min(req_w, out_w);
+        const need_h = @min(req_h, out_h);
+        if (self.mask_target != null and self.layer_target != null and
+            self.target_w >= need_w and self.target_h >= need_h and
+            self.target_w <= out_w and self.target_h <= out_h and
+            self.target_w <= @max(need_w * 2, @as(c_int, 256)) and
+            self.target_h <= @max(need_h * 2, @as(c_int, 256)))
+        {
             return true;
+        }
+        const sz = computeMaskedTargetSize(need_w, need_h, out_w, out_h);
+        if (sz.w <= 0 or sz.h <= 0) {
+            self.destroyOffscreenTargets();
+            return false;
         }
         self.destroyOffscreenTargets();
 
@@ -940,27 +1092,66 @@ pub const DesktopApp = struct {
             self.avatar_renderer,
             abi.SDL_PIXELFORMAT_RGBA32,
             .target,
-            w,
-            h,
+            sz.w,
+            sz.h,
         ) orelse return false;
         const layer = self.lib.syms.SDL_CreateTexture(
             self.avatar_renderer,
             abi.SDL_PIXELFORMAT_RGBA32,
             .target,
-            w,
-            h,
+            sz.w,
+            sz.h,
         ) orelse {
             self.lib.syms.SDL_DestroyTexture(mask);
             return false;
         };
 
-        _ = self.lib.syms.SDL_SetTextureScaleMode(mask, .linear);
-        _ = self.lib.syms.SDL_SetTextureScaleMode(layer, .linear);
+        _ = self.lib.syms.SDL_SetTextureScaleMode(mask, .nearest);
+        _ = self.lib.syms.SDL_SetTextureScaleMode(layer, .nearest);
         self.mask_target = mask;
         self.layer_target = layer;
-        self.target_w = w;
-        self.target_h = h;
+        self.target_w = sz.w;
+        self.target_h = sz.h;
         return true;
+    }
+
+    pub fn hasUploadedTextures(self: *const DesktopApp, generation: u64) bool {
+        return generation != 0 and
+            self.uploaded_texture_generation == generation and
+            self.live2d_textures.items.len > 0;
+    }
+
+    pub fn uploadLive2dTexturesAndRelease(self: *DesktopApp, avatar: *live2d.Live2dAvatar) !void {
+        if (avatar.textures.items.len == 0) return;
+        if (self.uploaded_texture_generation == avatar.texture_generation and
+            self.live2d_textures.items.len == avatar.textures.items.len)
+        {
+            return;
+        }
+        self.clearLive2dTextures();
+        for (avatar.textures.items) |*img| {
+            if (img.width == 0 or img.height == 0 or img.pixels.len < @as(usize, img.width) * @as(usize, img.height) * 4) {
+                try self.live2d_textures.append(self.gpa, null);
+                continue;
+            }
+            const tex = self.lib.syms.SDL_CreateTexture(
+                self.avatar_renderer,
+                abi.SDL_PIXELFORMAT_RGBA32,
+                .static,
+                @intCast(img.width),
+                @intCast(img.height),
+            );
+            if (tex) |t| {
+                _ = self.lib.syms.SDL_SetTextureScaleMode(t, .linear);
+                _ = self.lib.syms.SDL_SetTextureBlendMode(t, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
+                _ = self.lib.syms.SDL_UpdateTexture(t, null, img.pixels.ptr, @intCast(img.width * 4));
+            }
+            avatar.gpa.free(img.pixels);
+            img.pixels = &.{};
+            try self.live2d_textures.append(self.gpa, tex);
+        }
+        self.uploaded_texture_generation = avatar.texture_generation;
+        live2d.backend.trimProcessHeap();
     }
 
     fn ensureLive2dTextures(self: *DesktopApp, scene: live2d.RenderScene) !void {
@@ -1283,6 +1474,15 @@ pub const DesktopApp = struct {
         _ = self.lib.syms.SDL_RenderPresent(self.avatar_renderer);
     }
 
+    fn clearTargetRegion(self: *DesktopApp, target: *abi.SDL_Texture, clip_rect: *const abi.SDL_Rect, clear_frect: *const abi.SDL_FRect) void {
+        _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, target);
+        _ = self.lib.syms.SDL_SetRenderClipRect(self.avatar_renderer, clip_rect);
+        _ = self.lib.syms.SDL_SetRenderDrawBlendMode(self.avatar_renderer, abi.SDL_BLENDMODE_NONE);
+        _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
+        _ = self.lib.syms.SDL_RenderFillRect(self.avatar_renderer, clear_frect);
+        _ = self.lib.syms.SDL_SetRenderDrawBlendMode(self.avatar_renderer, abi.SDL_BLENDMODE_BLEND);
+    }
+
     fn renderLive2dScene(self: *DesktopApp, scene: live2d.RenderScene) !void {
         try self.ensureLive2dTextures(scene);
 
@@ -1296,11 +1496,25 @@ pub const DesktopApp = struct {
         const render_h: f32 = @floatFromInt(out_h_i);
         const win_w: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.width));
         const win_h: f32 = @floatFromInt(@max(@as(u32, 160), self.settings.window.height));
-        self.last_stage_transform = computeLive2dStageTransform(scene.canvas, render_w, render_h, self.settings.model);
+        const tf = computeLive2dStageTransform(scene.canvas, render_w, render_h, self.settings.model);
+        const shift = canvasOriginShift(scene.canvas);
+        self.last_stage_transform = tf;
         self.last_canvas_info = scene.canvas;
 
-        const has_targets = self.ensureOffscreenTargets(out_w_i, out_h_i);
-        self.bounds_pts.clearRetainingCapacity();
+        var max_mask_w: c_int = 0;
+        var max_mask_h: c_int = 0;
+        for (scene.drawables) |drawable| {
+            if (drawable.masks.len == 0) continue;
+            if (drawable.texture_index >= self.live2d_textures.items.len) continue;
+            if (self.live2d_textures.items[drawable.texture_index] == null) continue;
+            if (computeDrawableScreenBox(drawable, tf, scene.canvas, out_w_i, out_h_i)) |box| {
+                max_mask_w = @max(max_mask_w, box.w);
+                max_mask_h = @max(max_mask_h, box.h);
+            }
+        }
+
+        const has_targets = self.ensureOffscreenTargets(max_mask_w, max_mask_h, out_w_i, out_h_i);
+        var model_bounds: BoundsAccum = .{};
 
         for (scene.drawables) |drawable| {
             if (drawable.texture_index >= self.live2d_textures.items.len) continue;
@@ -1313,12 +1527,26 @@ pub const DesktopApp = struct {
             };
 
             if (drawable.masks.len > 0 and has_targets and self.mask_target != null and self.layer_target != null) {
+                const box = computeDrawableScreenBox(drawable, tf, scene.canvas, out_w_i, out_h_i) orelse continue;
                 const mask_target = self.mask_target.?;
                 const layer_target = self.layer_target.?;
+                const clip_rect: abi.SDL_Rect = .{ .x = 0, .y = 0, .w = box.w, .h = box.h };
+                const sub_frect: abi.SDL_FRect = .{
+                    .x = 0.0,
+                    .y = 0.0,
+                    .w = @floatFromInt(box.w),
+                    .h = @floatFromInt(box.h),
+                };
+                const dst_frect: abi.SDL_FRect = .{
+                    .x = @floatFromInt(box.x),
+                    .y = @floatFromInt(box.y),
+                    .w = sub_frect.w,
+                    .h = sub_frect.h,
+                };
+                const off_x: f32 = -@as(f32, @floatFromInt(box.x));
+                const off_y: f32 = -@as(f32, @floatFromInt(box.y));
 
-                _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, mask_target);
-                _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
-                _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
+                self.clearTargetRegion(mask_target, &clip_rect, &sub_frect);
 
                 for (drawable.masks) |mask_raw| {
                     if (mask_raw < 0) continue;
@@ -1330,16 +1558,18 @@ pub const DesktopApp = struct {
                     mask_d.opacity = 1.0;
                     mask_d.multiply_color = .{ 1.0, 1.0, 1.0, 1.0 };
                     _ = self.lib.syms.SDL_SetTextureBlendMode(mtex, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-                    try projectLive2dDrawable(
+                    try projectLive2dDrawableWithTransform(
                         self.gpa,
                         mask_d,
-                        scene.canvas,
-                        render_w,
-                        render_h,
-                        self.settings.model,
+                        tf,
+                        shift.x,
+                        shift.y,
                         1.0,
+                        off_x,
+                        off_y,
                         &self.verts,
                         &self.indices,
+                        null,
                         null,
                     );
                     if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
@@ -1354,21 +1584,21 @@ pub const DesktopApp = struct {
                     }
                 }
 
-                _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, layer_target);
-                _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
-                _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
+                self.clearTargetRegion(layer_target, &clip_rect, &sub_frect);
                 _ = self.lib.syms.SDL_SetTextureBlendMode(tex, abi.SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-                try projectLive2dDrawable(
+                try projectLive2dDrawableWithTransform(
                     self.gpa,
                     drawable,
-                    scene.canvas,
-                    render_w,
-                    render_h,
-                    self.settings.model,
+                    tf,
+                    shift.x,
+                    shift.y,
                     1.0,
+                    off_x,
+                    off_y,
                     &self.verts,
                     &self.indices,
-                    &self.bounds_pts,
+                    null,
+                    &model_bounds,
                 );
                 if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
                     _ = self.lib.syms.SDL_RenderGeometry(
@@ -1383,24 +1613,27 @@ pub const DesktopApp = struct {
 
                 const mask_blend = if (drawable.is_inverted_mask) self.blend_mask_inverted else self.blend_mask_normal;
                 _ = self.lib.syms.SDL_SetTextureBlendMode(mask_target, mask_blend);
-                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, mask_target, null, null);
+                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, mask_target, &sub_frect, &sub_frect);
+                _ = self.lib.syms.SDL_SetRenderClipRect(self.avatar_renderer, null);
 
                 _ = self.lib.syms.SDL_SetRenderTarget(self.avatar_renderer, null);
                 _ = self.lib.syms.SDL_SetTextureBlendMode(layer_target, dst_blend);
-                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, layer_target, null, null);
+                _ = self.lib.syms.SDL_RenderTexture(self.avatar_renderer, layer_target, &sub_frect, &dst_frect);
             } else {
                 _ = self.lib.syms.SDL_SetTextureBlendMode(tex, dst_blend);
-                try projectLive2dDrawable(
+                try projectLive2dDrawableWithTransform(
                     self.gpa,
                     drawable,
-                    scene.canvas,
-                    render_w,
-                    render_h,
-                    self.settings.model,
+                    tf,
+                    shift.x,
+                    shift.y,
                     1.0,
+                    0.0,
+                    0.0,
                     &self.verts,
                     &self.indices,
-                    &self.bounds_pts,
+                    null,
+                    &model_bounds,
                 );
                 if (self.verts.items.len > 0 and self.indices.items.len >= 3) {
                     _ = self.lib.syms.SDL_RenderGeometry(
@@ -1417,16 +1650,12 @@ pub const DesktopApp = struct {
 
         const scale_to_win_x = win_w / render_w;
         const scale_to_win_y = win_h / render_h;
-        for (self.bounds_pts.items) |*pt| {
-            pt[0] *= scale_to_win_x;
-            pt[1] *= scale_to_win_y;
-        }
         self.hit_state = .{
             .width = win_w,
             .height = win_h,
             .click_through = self.settings.window.click_through,
             .alpha_threshold = self.settings.window.alpha_threshold,
-            .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, win_w, win_h),
+            .bounds = model_bounds.toBoundingBox(scale_to_win_x, scale_to_win_y, 4.0, win_w, win_h),
             .custom_mesh_only = true,
             .borderless = self.settings.window.borderless,
         };
@@ -1821,4 +2050,60 @@ test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and s
             }
         }
     }.property, .{ .trials = 4 });
+}
+
+test "tight offscreen mask box and target sizing stay clamped within output bounds" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const out_w: c_int = smith.valueRangeAtMost(c_int, 320, 2560);
+            const out_h: c_int = smith.valueRangeAtMost(c_int, 320, 2160);
+            const canvas: live2d.cubism_dyn.CanvasInfo = .{
+                .width = 1.0,
+                .height = 2.0,
+                .origin_x = 0.5,
+                .origin_y = 1.0,
+                .pixels_per_unit = 3000.0,
+            };
+            const tf = computeLive2dStageTransform(canvas, @floatFromInt(out_w), @floatFromInt(out_h), .{});
+            const cx = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -20, 20))) / 100.0;
+            const cy = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, 10, 60))) / 100.0;
+            const half_w = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 2, 15))) / 100.0;
+            const half_h = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 2, 15))) / 100.0;
+
+            const positions = [_]live2d.backend.Vec2{
+                .{ .x = cx - half_w, .y = cy - half_h },
+                .{ .x = cx + half_w, .y = cy - half_h },
+                .{ .x = cx, .y = cy + half_h },
+            };
+            const uvs = [_]live2d.backend.Vec2{
+                .{ .x = 0.0, .y = 0.0 },
+                .{ .x = 1.0, .y = 0.0 },
+                .{ .x = 0.5, .y = 1.0 },
+            };
+            const idx = [_]u16{ 0, 1, 2 };
+            const mesh: live2d.DrawableMesh = .{
+                .drawable_index = 0,
+                .texture_index = 0,
+                .render_order = 1,
+                .opacity = 1.0,
+                .positions = &positions,
+                .uvs = &uvs,
+                .indices = &idx,
+            };
+
+            const box = computeDrawableScreenBox(mesh, tf, canvas, out_w, out_h) orelse return;
+            try std.testing.expect(box.x >= 0 and box.y >= 0);
+            try std.testing.expect(box.w > 0 and box.h > 0);
+            try std.testing.expect(box.x + box.w <= out_w);
+            try std.testing.expect(box.y + box.h <= out_h);
+
+            const target_sz = computeMaskedTargetSize(box.w, box.h, out_w, out_h);
+            try std.testing.expect(target_sz.w >= box.w and target_sz.w <= out_w);
+            try std.testing.expect(target_sz.h >= box.h and target_sz.h <= out_h);
+
+            const zero_sz = computeMaskedTargetSize(0, 0, out_w, out_h);
+            try std.testing.expectEqual(@as(c_int, 0), zero_sz.w);
+            try std.testing.expectEqual(@as(c_int, 0), zero_sz.h);
+        }
+    }.property, .{});
 }

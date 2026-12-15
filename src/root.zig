@@ -269,6 +269,11 @@ pub const PuppetRuntime = struct {
         return self.live2d_avatar.renderScene();
     }
 
+    pub fn releaseUploadedTexturePixels(self: *PuppetRuntime) void {
+        self.live2d_avatar.releaseTexturePixels();
+        live2d.backend.trimProcessHeap();
+    }
+
     pub fn hasRenderableScene(self: *const PuppetRuntime) bool {
         return switch (self.active_model_kind) {
             .live2d => self.live2dScene() != null,

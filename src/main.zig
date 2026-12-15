@@ -168,15 +168,46 @@ fn runDesktop(
     var rt = try puppet.PuppetRuntime.init(gpa, initial_settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
 
-    var load_outcome = loadConfiguredModel(io, environ_map, &rt);
+    const ModelLoadJob = struct {
+        io: std.Io,
+        environ_map: *const std.process.Environ.Map,
+        rt: *puppet.PuppetRuntime,
+        outcome: puppet.LoadOutcome = .fallback_procedural,
 
-    const sdl_path_slice = rt.settings.window.sdlPath();
-    var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, rt.settings, .{
+        fn run(job: *@This()) void {
+            job.outcome = loadConfiguredModel(job.io, job.environ_map, job.rt);
+        }
+    };
+
+    const app_init_settings = rt.settings;
+    var load_job: ModelLoadJob = .{
+        .io = io,
+        .environ_map = environ_map,
+        .rt = &rt,
+    };
+    var load_thread: ?std.Thread = std.Thread.spawn(.{}, ModelLoadJob.run, .{&load_job}) catch null;
+    defer if (load_thread) |th| th.join();
+    if (load_thread == null) {
+        load_job.run();
+    }
+
+    const sdl_path_slice = app_init_settings.window.sdlPath();
+    var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, app_init_settings, .{
         .auto_size_window = !had_existing_primary or isDefaultWindowDimensions(initial_settings.window),
         .sdl_path = if (sdl_path_slice.len > 0) sdl_path_slice else null,
     });
     defer app.deinit();
-    rt.applySettings(app.settings);
+
+    if (load_thread) |th| {
+        th.join();
+        load_thread = null;
+    }
+    var load_outcome = load_job.outcome;
+
+    var synced_settings = app.settings;
+    synced_settings.model = rt.settings.model;
+    rt.applySettings(synced_settings);
+    app.settings = rt.settings;
 
     var acp_runner = puppet.acp.AcpRunner.init(gpa, io, &acp_inbox);
     defer acp_runner.deinit();
@@ -239,6 +270,7 @@ fn runDesktop(
     var smoothed_fps: f32 = 0.0;
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
     var last_disk_poll_ms: u64 = prev_ticks;
+    var trimmed_after_render_gen: u64 = 0;
     while (app.running) {
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
@@ -344,8 +376,18 @@ fn runDesktop(
             .acp_processed_frames = rt.acp_engine.processed_frames,
         });
 
+        if (rt.active_model_kind == .live2d and rt.live2d_avatar.hasCpuTexturePixels()) {
+            try app.uploadLive2dTexturesAndRelease(&rt.live2d_avatar);
+        }
         const vrm_mesh = buildVrmMeshSlice(gpa, &rt, app.settings.window, &vrm_verts, &vrm_indices);
         const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), vrm_mesh);
+        if (rt.active_model_kind == .live2d and
+            trimmed_after_render_gen != rt.live2d_avatar.texture_generation and
+            app.hasUploadedTextures(rt.live2d_avatar.texture_generation))
+        {
+            trimmed_after_render_gen = rt.live2d_avatar.texture_generation;
+            rt.releaseUploadedTexturePixels();
+        }
         if (!keep_running) break;
     }
 }

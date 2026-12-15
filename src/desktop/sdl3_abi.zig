@@ -432,6 +432,7 @@ pub const Symbols = struct {
     SDL_SetTextureColorModFloat: *const fn (texture: *SDL_Texture, r: f32, g: f32, b: f32) callconv(.c) bool,
     SDL_SetTextureAlphaModFloat: *const fn (texture: *SDL_Texture, alpha: f32) callconv(.c) bool,
     SDL_SetRenderTarget: *const fn (renderer: *SDL_Renderer, texture: ?*SDL_Texture) callconv(.c) bool,
+    SDL_SetRenderClipRect: *const fn (renderer: *SDL_Renderer, rect: ?*const SDL_Rect) callconv(.c) bool,
     SDL_RenderTexture: *const fn (renderer: *SDL_Renderer, texture: *SDL_Texture, srcrect: ?*const SDL_FRect, dstrect: ?*const SDL_FRect) callconv(.c) bool,
     SDL_ComposeCustomBlendMode: *const fn (
         srcColorFactor: SDL_BlendFactor,
@@ -607,6 +608,7 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateTexture) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_UpdateTexture) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetRenderTarget) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_SetRenderClipRect) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_ComposeCustomBlendMode) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetPrimaryDisplay) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetDisplayForWindow) != 0);

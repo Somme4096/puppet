@@ -848,6 +848,7 @@ fn renderLive2dPortraitRgba(
 ) bool {
     var av = live2d.Live2dAvatar.init(gpa, 0x5052_4556_4945_5701);
     defer av.deinit();
+    av.max_texture_dim = 512;
 
     if (resolveBuiltinLive2dAsset(gpa, io, platformCubismLibName())) |lib_path| {
         defer gpa.free(lib_path);

@@ -4,6 +4,18 @@ const prop = @import("prop");
 
 extern "c" fn fflush(stream: ?*anyopaque) c_int;
 extern "c" fn close(fd: c_int) c_int;
+extern "c" fn dlopen(filename: ?[*:0]const u8, flags: c_int) ?*anyopaque;
+
+var libm_preloaded: std.atomic.Value(bool) = .init(false);
+
+fn ensureGlobalLibm() void {
+    if (comptime builtin.os.tag != .linux or !builtin.link_libc) return;
+    if (libm_preloaded.load(.acquire)) return;
+    const rtld_lazy: c_int = 0x00001;
+    const rtld_global: c_int = 0x00100;
+    _ = dlopen("libm.so.6", rtld_lazy | rtld_global);
+    libm_preloaded.store(true, .release);
+}
 
 pub const csm_alignof_moc: usize = 64;
 pub const csm_alignof_model: usize = 16;
@@ -156,6 +168,7 @@ pub const Library = struct {
     api: Api,
 
     pub fn open(explicit_path: ?[]const u8, diagnostics: ?*LoadDiagnostics) LoadError!Library {
+        ensureGlobalLibm();
         var diag: LoadDiagnostics = .{};
         defer if (diagnostics) |out| {
             out.* = diag;

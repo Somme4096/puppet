@@ -25,10 +25,12 @@ pub const AcpEngine = struct {
     negotiated_protocol: u16 = protocol.protocol_v2,
     processed_frames: u64 = 0,
     pending_replies: std.ArrayList([]u8) = .empty,
+    speech_buf: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *AcpEngine, gpa: std.mem.Allocator) void {
         self.clearReplies(gpa);
         self.pending_replies.deinit(gpa);
+        self.speech_buf.deinit(gpa);
     }
 
     pub fn clearReplies(self: *AcpEngine, gpa: std.mem.Allocator) void {
@@ -43,9 +45,12 @@ pub const AcpEngine = struct {
         self.clearReplies(gpa);
         var replies = self.pending_replies;
         replies.clearRetainingCapacity();
+        var speech = self.speech_buf;
+        speech.clearRetainingCapacity();
         self.* = .{
             .auto_approve_readonly = keep_auto,
             .pending_replies = replies,
+            .speech_buf = speech,
         };
     }
 
@@ -78,7 +83,7 @@ pub const AcpEngine = struct {
         defer parsed.deinit();
         self.processed_frames +|= 1;
 
-        return switch (parsed.frame) {
+        var out = switch (parsed.frame) {
             .notification => |note| blk: {
                 const method = protocol.Method.fromString(note.method);
                 if (method == .session_update) {
@@ -117,6 +122,12 @@ pub const AcpEngine = struct {
             },
             .error_response => self.snapshot(),
         };
+        if (out.speech_delta.len > 0) {
+            self.speech_buf.clearRetainingCapacity();
+            try self.speech_buf.appendSlice(gpa, out.speech_delta);
+            out.speech_delta = self.speech_buf.items;
+        }
+        return out;
     }
 
     pub fn onSessionUpdate(self: *AcpEngine, update: protocol.SessionUpdate) IngestOutput {
