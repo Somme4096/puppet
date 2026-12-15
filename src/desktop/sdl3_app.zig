@@ -90,6 +90,42 @@ pub const HitTestState = struct {
         });
     }
 
+    pub fn headBounds(self: *const HitTestState) frame_pacer.BoundingBox {
+        if (self.custom_mesh_only) {
+            if (!self.bounds.valid) return .{};
+            const bw = self.bounds.width();
+            const bh = self.bounds.height();
+            if (bw <= 0.0 or bh <= 0.0) return .{};
+            const inset_x = bw * 0.15;
+            return .{
+                .min_x = self.bounds.min_x + inset_x,
+                .min_y = self.bounds.min_y,
+                .max_x = self.bounds.max_x - inset_x,
+                .max_y = self.bounds.min_y + bh * 0.40,
+                .valid = true,
+            };
+        }
+        const hr = @max(1.0, self.head_r * 1.15);
+        return .{
+            .min_x = @max(0.0, self.head_cx - hr),
+            .min_y = @max(0.0, self.head_cy - hr),
+            .max_x = @min(self.width, self.head_cx + hr),
+            .max_y = @min(self.height, self.head_cy + hr),
+            .valid = true,
+        };
+    }
+
+    pub fn isPointInHead(self: *const HitTestState, x: f32, y: f32) bool {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
+        if (self.custom_mesh_only) {
+            return self.headBounds().contains(x, y);
+        }
+        const hr = @max(1.0, self.head_r * 1.15);
+        const dx = (x - self.head_cx) / hr;
+        const dy = (y - self.head_cy) / hr;
+        return dx * dx + dy * dy <= 1.0;
+    }
+
     pub fn classifyHitTest(self: *const HitTestState, x: i32, y: i32) abi.SDL_HitTestResult {
         const fx: f32 = @floatFromInt(x);
         const fy: f32 = @floatFromInt(y);
@@ -563,6 +599,31 @@ pub const CursorTracker = struct {
         return moved;
     }
 
+    pub fn resolveHoverPoint(
+        self: *const CursorTracker,
+        global_pos: ?[2]f32,
+        window_pos: ?[2]i32,
+        win_w: f32,
+        win_h: f32,
+        allow_global_passthrough: bool,
+    ) ?[2]f32 {
+        if (self.inside_window and self.has_sample and isPointInsideWindow(self.last_x, self.last_y, win_w, win_h)) {
+            return .{ self.last_x, self.last_y };
+        }
+        if (allow_global_passthrough and !self.is_wayland) {
+            if (global_pos) |gp| {
+                if (window_pos) |wp| {
+                    const lx = gp[0] - @as(f32, @floatFromInt(wp[0]));
+                    const ly = gp[1] - @as(f32, @floatFromInt(wp[1]));
+                    if (isPointInsideWindow(lx, ly, win_w, win_h)) {
+                        return .{ lx, ly };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     pub fn resolveGaze(
         self: *const CursorTracker,
         now_ms: u64,
@@ -875,6 +936,7 @@ pub const DesktopApp = struct {
     last_applied_pos_y: i32 = 0,
     last_applied_click_through: bool = false,
     cursor_gaze: core.avatar.GazeTarget = .{},
+    hovering_head: bool = false,
     pointer_events: std.ArrayList(AvatarPointerEvent) = .empty,
     avatar_pointer_down: bool = false,
     settings_changed: bool = false,
@@ -1267,6 +1329,14 @@ pub const DesktopApp = struct {
             self.last_stage_transform,
             self.last_canvas_info,
         );
+
+        const prev_hovering = self.hovering_head;
+        const allow_global = self.settings.window.click_through and !self.pacer.minimized and !self.pacer.occluded;
+        const hover_pt = self.cursor_tracker.resolveHoverPoint(global_pos, window_pos, w, h, allow_global);
+        self.hovering_head = if (hover_pt) |pt| self.hit_state.isPointInHead(pt[0], pt[1]) else false;
+        if (self.hovering_head != prev_hovering) {
+            self.pacer.markActivity(now_ms);
+        }
     }
 
     fn handleSdlEvent(self: *DesktopApp, ev: *const abi.SDL_Event) void {
@@ -1315,6 +1385,9 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_WINDOW_MOUSE_LEAVE => {
                 if (ev.window.windowID == self.avatar_window_id) {
                     self.cursor_tracker.onWindowLeave();
+                    if (self.is_wayland or !self.settings.window.click_through) {
+                        self.hovering_head = false;
+                    }
                     if (self.is_wayland) {
                         self.cursor_gaze = .{ .active = false };
                     }
@@ -2104,6 +2177,48 @@ test "tight offscreen mask box and target sizing stay clamped within output boun
             const zero_sz = computeMaskedTargetSize(0, 0, out_w, out_h);
             try std.testing.expectEqual(@as(c_int, 0), zero_sz.w);
             try std.testing.expectEqual(@as(c_int, 0), zero_sz.h);
+        }
+    }.property, .{});
+}
+
+test "HitTestState head region and CursorTracker resolveHoverPoint detect stationary head hover" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const win_w: f32 = @floatFromInt(smith.valueRangeAtMost(u16, 400, 2048));
+            const win_h: f32 = @floatFromInt(smith.valueRangeAtMost(u16, 500, 2160));
+            const bx0 = win_w * 0.15;
+            const bx1 = win_w * 0.85;
+            const by0 = win_h * 0.16;
+            const by1 = win_h;
+
+            const hit: HitTestState = .{
+                .width = win_w,
+                .height = win_h,
+                .bounds = .{ .min_x = bx0, .min_y = by0, .max_x = bx1, .max_y = by1, .valid = true },
+                .custom_mesh_only = true,
+            };
+            const head = hit.headBounds();
+            try std.testing.expect(head.valid);
+            const hcx = (head.min_x + head.max_x) * 0.5;
+            const hcy = (head.min_y + head.max_y) * 0.5;
+            try std.testing.expect(hit.isPointInHead(hcx, hcy));
+            try std.testing.expect(!hit.isPointInHead(hcx, by0 + (by1 - by0) * 0.75));
+            try std.testing.expect(!hit.isPointInHead(2.0, hcy));
+
+            var tracker: CursorTracker = .{ .is_wayland = smith.value(bool) };
+            tracker.onLocalPointer(hcx, hcy, win_w, win_h, 100);
+            const pt_inside = tracker.resolveHoverPoint(null, null, win_w, win_h, false);
+            try std.testing.expect(pt_inside != null);
+            try std.testing.expect(hit.isPointInHead(pt_inside.?[0], pt_inside.?[1]));
+
+            tracker.onWindowLeave();
+            try std.testing.expect(tracker.resolveHoverPoint(.{ 100.0 + hcx, 50.0 + hcy }, .{ 100, 50 }, win_w, win_h, false) == null);
+
+            if (!tracker.is_wayland) {
+                const pt_pass = tracker.resolveHoverPoint(.{ 100.0 + hcx, 50.0 + hcy }, .{ 100, 50 }, win_w, win_h, true);
+                try std.testing.expect(pt_pass != null);
+                try std.testing.expect(hit.isPointInHead(pt_pass.?[0], pt_pass.?[1]));
+            }
         }
     }.property, .{});
 }

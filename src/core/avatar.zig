@@ -126,6 +126,57 @@ pub const TouchHitZone = enum {
     body,
 };
 
+pub const HeadpatConfig = struct {
+    trigger_duration_s: f32 = 1.2,
+    release_delay_s: f32 = 0.6,
+};
+
+pub const HeadpatController = struct {
+    config: HeadpatConfig = .{},
+    hover_elapsed_s: f32 = 0.0,
+    release_remaining_s: f32 = 0.0,
+    active: bool = false,
+
+    pub fn step(self: *HeadpatController, hovering_head: bool, dt_raw: f32) bool {
+        const dt = if (std.math.isFinite(dt_raw) and dt_raw > 0.0) @min(dt_raw, 0.25) else 0.0;
+        const trig = @max(@as(f32, 0.1), if (std.math.isFinite(self.config.trigger_duration_s)) self.config.trigger_duration_s else 1.2);
+        const rel = @max(@as(f32, 0.0), if (std.math.isFinite(self.config.release_delay_s)) self.config.release_delay_s else 0.6);
+
+        if (hovering_head) {
+            self.hover_elapsed_s = @min(trig, self.hover_elapsed_s + dt);
+            if (self.hover_elapsed_s >= trig) {
+                self.active = true;
+                self.release_remaining_s = rel;
+            }
+        } else {
+            if (self.active) {
+                if (self.release_remaining_s > dt) {
+                    self.release_remaining_s -= dt;
+                } else {
+                    self.release_remaining_s = 0.0;
+                    self.active = false;
+                    self.hover_elapsed_s = 0.0;
+                }
+            } else {
+                self.hover_elapsed_s = @max(0.0, self.hover_elapsed_s - dt * 2.0);
+            }
+        }
+        return self.active;
+    }
+
+    pub fn progress(self: *const HeadpatController) f32 {
+        if (self.active) return 1.0;
+        const trig = @max(@as(f32, 0.1), if (std.math.isFinite(self.config.trigger_duration_s)) self.config.trigger_duration_s else 1.2);
+        return clamp01(self.hover_elapsed_s / trig);
+    }
+
+    pub fn reset(self: *HeadpatController) void {
+        self.hover_elapsed_s = 0.0;
+        self.release_remaining_s = 0.0;
+        self.active = false;
+    }
+};
+
 pub const AvatarModelRef = struct {
     id: []const u8,
     display_model_id: []const u8,
@@ -243,6 +294,50 @@ test "vowel weights and gaze targets clamp arbitrary finite and non-finite input
             try std.testing.expect(gc.x >= -1.0 and gc.x <= 1.0);
             try std.testing.expect(gc.y >= -1.0 and gc.y <= 1.0);
             try std.testing.expect((AvatarPoseOutput{}).isFinite());
+        }
+    }.property, .{});
+}
+
+test "HeadpatController triggers after sustained hover, ignores brief passes, and releases after delay" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const trig_ms = smith.valueRangeAtMost(u16, 400, 2000);
+            const rel_ms = smith.valueRangeAtMost(u16, 200, 1200);
+            var hp: HeadpatController = .{
+                .config = .{
+                    .trigger_duration_s = @as(f32, @floatFromInt(trig_ms)) / 1000.0,
+                    .release_delay_s = @as(f32, @floatFromInt(rel_ms)) / 1000.0,
+                },
+            };
+
+            try std.testing.expect(!hp.step(true, std.math.nan(f32)));
+            try std.testing.expect(!hp.step(true, -1.0));
+
+            const brief_s = hp.config.trigger_duration_s * 0.4;
+            var acc: f32 = 0.0;
+            while (acc + 0.05 < brief_s) : (acc += 0.05) {
+                try std.testing.expect(!hp.step(true, 0.05));
+            }
+            for (0..30) |_| {
+                try std.testing.expect(!hp.step(false, 0.05));
+            }
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), hp.progress(), 1e-4);
+
+            var elapsed: f32 = 0.0;
+            while (elapsed < hp.config.trigger_duration_s + 0.1) : (elapsed += 0.05) {
+                _ = hp.step(true, 0.05);
+            }
+            try std.testing.expect(hp.active);
+            try std.testing.expectApproxEqAbs(@as(f32, 1.0), hp.progress(), 1e-4);
+
+            try std.testing.expect(hp.step(false, 0.05));
+
+            var rel_elapsed: f32 = 0.0;
+            while (rel_elapsed < hp.config.release_delay_s + 0.1) : (rel_elapsed += 0.05) {
+                _ = hp.step(false, 0.05);
+            }
+            try std.testing.expect(!hp.active);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.0), hp.progress(), 1e-4);
         }
     }.property, .{});
 }

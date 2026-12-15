@@ -139,6 +139,8 @@ pub const PuppetRuntime = struct {
     live2d_avatar: live2d.Live2dAvatar,
     vrm_avatar: vrm.backend.VrmAvatar,
     pacer: desktop.frame_pacer.FramePacer,
+    headpat: core.avatar.HeadpatController = .{},
+    hovering_head: bool = false,
     active_model_kind: core.avatar.AvatarModelType = .live2d,
     active_model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
     active_model_path_len: usize = 0,
@@ -381,6 +383,14 @@ pub const PuppetRuntime = struct {
         return out;
     }
 
+    pub fn setHeadHover(self: *PuppetRuntime, hovering: bool) void {
+        self.hovering_head = hovering;
+    }
+
+    pub fn isHeadpatActive(self: *const PuppetRuntime) bool {
+        return self.headpat.active;
+    }
+
     pub fn step(
         self: *PuppetRuntime,
         dt_raw: f32,
@@ -398,9 +408,11 @@ pub const PuppetRuntime = struct {
             (self.cadence.isSpeaking() or self.acp_engine.speech_active);
 
         const mapper_snap = self.acp_engine.snapshot();
+        const headpat_active = self.headpat.step(self.hovering_head, dt);
+        const effective_emotion: core.avatar.Emotion = if (headpat_active) .happy else mapper_snap.emotion;
         const frame_in: core.avatar.AvatarFrameInput = .{
             .dt = dt,
-            .emotion = mapper_snap.emotion,
+            .emotion = effective_emotion,
             .activity = mapper_snap.activity,
             .vowels = vowels,
             .gaze = gaze,
@@ -427,7 +439,7 @@ pub const PuppetRuntime = struct {
         const sleep_ms = self.pacer.nextSleepMs(now_ms);
 
         return .{
-            .emotion = mapper_snap.emotion,
+            .emotion = effective_emotion,
             .activity = mapper_snap.activity,
             .pose = pose,
             .pacer_mode = mode,
@@ -542,4 +554,54 @@ test "PuppetRuntime loadModelWithFallback defaults to Hiyori and recovers on bro
             }
         }
     }.property, .{ .trials = 1 });
+}
+
+test "PuppetRuntime switches to happy expression after sustained head hover without cursor tracking" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            var cfg = core.settings.AppSettings.default();
+            cfg.model.kind = smith.value(core.avatar.AvatarModelType);
+            cfg.motion.cursor_tracking = false;
+
+            var rt = try PuppetRuntime.init(gpa, cfg, smith.value(u64), 1000);
+            defer rt.deinit();
+
+            const base_emotion = smith.value(core.avatar.Emotion);
+            rt.setPreviewEmotion(base_emotion);
+
+            rt.setHeadHover(true);
+            var now_ms: u64 = 1000;
+            for (0..10) |_| {
+                now_ms += 50;
+                const s = try rt.step(0.05, now_ms, .{ .active = false });
+                try std.testing.expect(s.pose.isFinite());
+                try std.testing.expectEqual(base_emotion, s.emotion);
+            }
+            try std.testing.expect(!rt.isHeadpatActive());
+
+            var happy_snap: RuntimeSnapshot = undefined;
+            for (0..25) |_| {
+                now_ms += 50;
+                happy_snap = try rt.step(0.05, now_ms, .{ .active = false });
+                try std.testing.expect(happy_snap.pose.isFinite());
+            }
+            try std.testing.expect(rt.isHeadpatActive());
+            try std.testing.expectEqual(core.avatar.Emotion.happy, happy_snap.emotion);
+            if (cfg.model.kind == .live2d) {
+                try std.testing.expect(rt.live2d_avatar.emotion_blender.current.mouth_form > 0.4);
+                try std.testing.expect(rt.live2d_avatar.emotion_blender.current.eye_smile_l > 0.4);
+            }
+
+            rt.setHeadHover(false);
+            var after_snap = happy_snap;
+            for (0..20) |_| {
+                now_ms += 50;
+                after_snap = try rt.step(0.05, now_ms, .{ .active = false });
+                try std.testing.expect(after_snap.pose.isFinite());
+            }
+            try std.testing.expect(!rt.isHeadpatActive());
+            try std.testing.expectEqual(base_emotion, after_snap.emotion);
+        }
+    }.property, .{});
 }

@@ -271,6 +271,7 @@ fn runDesktop(
     var prev_ticks: u64 = app.lib.syms.SDL_GetTicks();
     var last_disk_poll_ms: u64 = prev_ticks;
     var trimmed_after_render_gen: u64 = 0;
+    var prev_headpat_active = false;
     while (app.running) {
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
@@ -353,7 +354,14 @@ fn runDesktop(
             app.pacer.markActivity(now_ticks);
         }
 
+        rt.setHeadHover(app.hovering_head);
         const snap = try rt.step(dt, now_ticks, app.cursor_gaze);
+        const headpat_active = rt.isHeadpatActive();
+        if (headpat_active != prev_headpat_active) {
+            prev_headpat_active = headpat_active;
+            app.requestImmediateRender();
+            app.pacer.markActivity(now_ticks);
+        }
         const inst_fps: f32 = if (dt_ms > 0)
             1000.0 / @as(f32, @floatFromInt(dt_ms))
         else

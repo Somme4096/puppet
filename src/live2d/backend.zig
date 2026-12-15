@@ -634,7 +634,9 @@ pub const Live2dAvatar = struct {
         self.elapsed_s += safe_dt;
 
         const emo = self.emotion_blender.step(input.emotion, safe_dt);
-        _ = self.expressions.activateWeighted(input.emotion.toName(), 1.0);
+        if (!self.expressions.activateWeighted(input.emotion.toName(), 1.0)) {
+            self.expressions.reset();
+        }
 
         const eye_out = self.eye_tracking.step(
             safe_dt,
@@ -788,14 +790,14 @@ pub const Live2dAvatar = struct {
             cm.setParameterById("ParamEyeBallY", pose.eye_y);
             cm.setParameterById("ParamEyeLOpen", pose.eye_blink_l);
             cm.setParameterById("ParamEyeROpen", pose.eye_blink_r);
-            cm.setParameterById("ParamEyeLSmile", @max(emo.eye_smile_l, touch_smile));
-            cm.setParameterById("ParamEyeRSmile", @max(emo.eye_smile_r, touch_smile));
-            cm.setParameterById("ParamBrowLY", emo.brow_y);
-            cm.setParameterById("ParamBrowRY", emo.brow_y);
+            setParameterByAliases(cm, &.{ "ParamEyeLSmile", "ParamEyeSmile" }, @max(emo.eye_smile_l, touch_smile));
+            setParameterByAliases(cm, &.{ "ParamEyeRSmile", "ParamEyeSmileR" }, @max(emo.eye_smile_r, touch_smile));
+            setParameterByAliases(cm, &.{ "ParamBrowLY", "ParamBrowLYY" }, emo.brow_y);
+            setParameterByAliases(cm, &.{ "ParamBrowRY", "ParamBrowRY7", "ParamBrowRYY" }, emo.brow_y);
             cm.setParameterById("ParamBrowLAngle", emo.brow_angle);
-            cm.setParameterById("ParamBrowRAngle", emo.brow_angle);
+            setParameterByAliases(cm, &.{ "ParamBrowRAngle", "ParamBrowRAngle2" }, emo.brow_angle);
             cm.setParameterById("ParamBrowLForm", emo.brow_form);
-            cm.setParameterById("ParamBrowRForm", emo.brow_form);
+            setParameterByAliases(cm, &.{ "ParamBrowRForm", "ParamBrowRForm2" }, emo.brow_form);
             cm.setParameterById("ParamMouthForm", emo.mouth_form);
             cm.setParameterById("ParamCheek", emo.cheek);
             cm.setParameterById("ParamBreath", pose.breath);
@@ -976,6 +978,15 @@ fn loadTexturesParallel(
         }
     }
     return out;
+}
+
+fn setParameterByAliases(cm: *cubism_dyn.CubismModel, ids: []const []const u8, value: f32) void {
+    for (ids) |id| {
+        if (cm.findParameterIndex(id) != null) {
+            cm.setParameterById(id, value);
+            return;
+        }
+    }
 }
 
 fn selectIdleMotionRef(motions: []const model_json.Model3MotionRef) ?model_json.Model3MotionRef {
