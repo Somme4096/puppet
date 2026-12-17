@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const build_options = @import("build_options");
 pub const prop = @import("prop");
 pub const core = @import("core/mod.zig");
 pub const audio = @import("audio/mod.zig");
@@ -12,7 +13,7 @@ pub const acp = @import("acp/mod.zig");
 pub const desktop = @import("desktop/mod.zig");
 pub const web = @import("web/mod.zig");
 
-pub const version = "0.0.0";
+pub const version = build_options.version;
 
 pub const default_live2d_model_candidates = [_][]const u8{
     "Hiyori/Hiyori.model3.json",

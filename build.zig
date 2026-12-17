@@ -1,5 +1,6 @@
 const builtin = @import("builtin");
 const std = @import("std");
+const manifest = @import("build.zig.zon");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{
@@ -8,6 +9,9 @@ pub fn build(b: *std.Build) void {
         },
     });
     const optimize = b.standardOptimizeOption(.{});
+
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", manifest.version);
 
     const prop_mod = b.addModule("prop", .{
         .root_source_file = b.path("src/prop.zig"),
@@ -42,6 +46,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "toml", .module = toml_mod },
         },
     });
+    mod.addOptions("build_options", build_options);
 
     const exe = b.addExecutable(.{
         .name = "puppet",

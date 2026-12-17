@@ -45,7 +45,7 @@ $ ./zig-out/bin/puppet
  / ____/ /_/ / ____/ ____/ /___  / /    
 /_/    \____/_/   /_/   /_____/ /_/
 
-Starting puppet v0.0.0...
+Starting puppet v0.20.52...
 
 Using Live2D model at /var/home/somme/src/puppet/assets/live2d/Hiyori/Hiyori.model3.json
 Window size 340x450

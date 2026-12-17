@@ -494,13 +494,15 @@ test "formatStartupStatusAlloc formats banner, version, model line, window size,
             const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{port});
             defer gpa.free(url);
 
-            const banner = try formatStartupStatusAlloc(gpa, "0.0.0", url, kind, model_path, width, height);
+            const banner = try formatStartupStatusAlloc(gpa, puppet.version, url, kind, model_path, width, height);
             defer gpa.free(banner);
 
             const expected_kind = switch (kind) {
                 .live2d => "Live2D",
                 .vrm => "VRM",
             };
+            const expected_version = try std.fmt.allocPrint(gpa, "Starting puppet v{s}...", .{puppet.version});
+            defer gpa.free(expected_version);
             const expected_size = try std.fmt.allocPrint(gpa, "Window size {d}x{d}", .{ width, height });
             defer gpa.free(expected_size);
             const expected_webui = try std.fmt.allocPrint(gpa, "WebUI launched at {s}", .{url});
@@ -508,7 +510,7 @@ test "formatStartupStatusAlloc formats banner, version, model line, window size,
 
             try std.testing.expect(std.mem.indexOf(u8, banner, "/_/    \\____/_/") != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, "@Somme4096") == null);
-            try std.testing.expect(std.mem.indexOf(u8, banner, "Starting puppet v0.0.0...") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, expected_version) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_kind) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, if (use_empty_path) "procedural fallback" else model_path) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_size) != null);
