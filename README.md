@@ -6,14 +6,21 @@
 
 ## Usage
 
-```sh
-zig build fetch-live2d
-zig build
-./zig-out/bin/puppet
-```
+```console
+$ zig build fetch-live2d
+$ zig build
+$ ./zig-out/bin/puppet
+    ____  __  ______  ____  ____________
+   / __ \/ / / / __ \/ __ \/ ____/_  __/
+  / /_/ / / / / /_/ / /_/ / __/   / /   
+ / ____/ /_/ / ____/ ____/ /___  / /    
+/_/    \____/_/   /_/   /_____/ /_/
 
-```text
-puppet started: webui=http://127.0.0.1:4173 model=live2d (assets/live2d/Hiyori/Hiyori.model3.json) window=340x450
+Starting puppet v0.0.0...
+
+Using Live2D model at /var/home/somme/src/puppet/assets/live2d/Hiyori/Hiyori.model3.json
+Window size 340x450
+WebUI launched at http://127.0.0.1:4173
 ```
 
 ## Features

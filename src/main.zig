@@ -40,19 +40,37 @@ fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
     return printStream(io, .stderr(), fmt, args);
 }
 
+const startup_banner =
+    \\    ____  __  ______  ____  ____________
+    \\   / __ \/ / / / __ \/ __ \/ ____/_  __/
+    \\  / /_/ / / / / /_/ / /_/ / __/   / /   
+    \\ / ____/ /_/ / ____/ ____/ /___  / /    
+    \\/_/    \____/_/   /_/   /_____/ /_/
+;
+
 pub fn formatStartupStatusAlloc(
     gpa: std.mem.Allocator,
+    version: []const u8,
     webui_url: []const u8,
     model_kind: puppet.core.avatar.AvatarModelType,
     model_path: []const u8,
     window_width: u32,
     window_height: u32,
 ) ![]u8 {
-    const shown_path = if (model_path.len > 0) model_path else "procedural";
+    const kind_label = switch (model_kind) {
+        .live2d => "Live2D",
+        .vrm => "VRM",
+    };
+    const model_line = if (model_path.len > 0)
+        try std.fmt.allocPrint(gpa, "Using {s} model at {s}", .{ kind_label, model_path })
+    else
+        try std.fmt.allocPrint(gpa, "Using {s} procedural fallback", .{kind_label});
+    defer gpa.free(model_line);
+
     return std.fmt.allocPrint(
         gpa,
-        "puppet started: webui={s} model={s} ({s}) window={d}x{d}\n",
-        .{ webui_url, @tagName(model_kind), shown_path, window_width, window_height },
+        "{s}\n\nStarting puppet v{s}...\n\n{s}\nWindow size {d}x{d}\nWebUI launched at {s}\n",
+        .{ startup_banner, version, model_line, window_width, window_height, webui_url },
     );
 }
 
@@ -264,16 +282,24 @@ fn runDesktop(
 
     if (config_server.urlAlloc(gpa)) |url| {
         defer gpa.free(url);
+        const raw_model_path = rt.activeModelPath();
+        const abs_model_path: ?[:0]u8 = if (raw_model_path.len > 0)
+            std.Io.Dir.cwd().realPathFileAlloc(io, raw_model_path, gpa) catch null
+        else
+            null;
+        defer if (abs_model_path) |p| gpa.free(p);
+        const shown_model_path: []const u8 = if (abs_model_path) |p| p else raw_model_path;
         if (formatStartupStatusAlloc(
             gpa,
+            puppet.version,
             url,
             rt.active_model_kind,
-            rt.activeModelPath(),
+            shown_model_path,
             app.settings.window.width,
             app.settings.window.height,
-        )) |line| {
-            defer gpa.free(line);
-            printStdout(io, "{s}", .{line}) catch {};
+        )) |banner| {
+            defer gpa.free(banner);
+            printStdout(io, "{s}", .{banner}) catch {};
         } else |_| {}
         if (config_server.port != rt.settings.web.port) {
             printStderr(
@@ -454,7 +480,7 @@ test "validateZeroCliArgs accepts empty invocation and rejects all command-line 
     }.property, .{});
 }
 
-test "formatStartupStatusAlloc includes webui address, model kind, path, and window size" {
+test "formatStartupStatusAlloc formats banner, version, model line, window size, and webui address" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const gpa = std.testing.allocator;
@@ -463,18 +489,31 @@ test "formatStartupStatusAlloc includes webui address, model kind, path, and win
             const height = smith.valueRangeAtMost(u32, 160, 2160);
             const kind = smith.value(puppet.core.avatar.AvatarModelType);
             const use_empty_path = smith.value(bool);
-            const model_path = if (use_empty_path) "" else "assets/live2d/Hiyori/Hiyori.model3.json";
+            const model_path = if (use_empty_path) "" else "/abs/path/Hiyori.model3.json";
 
             const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{port});
             defer gpa.free(url);
 
-            const line = try formatStartupStatusAlloc(gpa, url, kind, model_path, width, height);
-            defer gpa.free(line);
+            const banner = try formatStartupStatusAlloc(gpa, "0.0.0", url, kind, model_path, width, height);
+            defer gpa.free(banner);
 
-            try std.testing.expect(std.mem.indexOf(u8, line, url) != null);
-            try std.testing.expect(std.mem.indexOf(u8, line, @tagName(kind)) != null);
-            try std.testing.expect(std.mem.indexOf(u8, line, if (use_empty_path) "procedural" else model_path) != null);
-            try std.testing.expect(std.mem.endsWith(u8, line, "\n"));
+            const expected_kind = switch (kind) {
+                .live2d => "Live2D",
+                .vrm => "VRM",
+            };
+            const expected_size = try std.fmt.allocPrint(gpa, "Window size {d}x{d}", .{ width, height });
+            defer gpa.free(expected_size);
+            const expected_webui = try std.fmt.allocPrint(gpa, "WebUI launched at {s}", .{url});
+            defer gpa.free(expected_webui);
+
+            try std.testing.expect(std.mem.indexOf(u8, banner, "/_/    \\____/_/") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "@Somme4096") == null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "Starting puppet v0.0.0...") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, expected_kind) != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, if (use_empty_path) "procedural fallback" else model_path) != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, expected_size) != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, expected_webui) != null);
+            try std.testing.expect(std.mem.endsWith(u8, banner, "\n"));
         }
     }.property, .{});
 }
