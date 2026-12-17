@@ -14,11 +14,10 @@ zig build
 
 ## Features
 
-- `Live2dAvatar` evaluates emotions, cursor eye tracking, spring physics, hover headpat triggers, and `.model3.json`, `.motion3.json`, and `.exp3.json` assets, loading `CubismCore` optionally at runtime via `std.DynLib` and falling back to the `Hiyori` sample model.
-- `VrmAvatar` parses `VRM` 0.0 and 1.0 `.glb` files, blends expressions, runs `VRMC_springBone` Verlet physics, and computes camera projection and ray-sphere hit-testing.
-- `DesktopApp` renders a transparent, borderless, always-on-top `SDL3` overlay window with click-through hit-testing, frameless edge resize, cross-window eye tracking, and adaptive `FramePacer` throttling (60, 20, or 0 FPS).
-- `AcpEngine`, `AcpInbox`, and `AcpRunner` consolidate `ACP` v1 and v2 `NDJSON` framing, read-only permission auto-approval, managed subprocess sessions, and avatar motion via `CadenceGenerator` and `MagicLive2dDriver`.
-- `ConfigServer`, `ConfigStore`, and `LoadedConfigSet` serve an embedded `HTTP` `WebUI` for configuration and avatar management backed by `~/.config/puppet/config.toml` and drop-in `TOML` files with hot-applied updates.
+- **Live2D and VRM avatars**: `puppet` displays `Live2D` models (`.model3.json`, `.motion3.json`, `.exp3.json`, and the `Hiyori` sample via `CubismCore`) and `VRM` 0.0 and 1.0 `.glb` models with spring physics, auto-blinking, eye saccades, idle breathing, and lip-sync cadence.
+- **Interactive desktop overlay**: `puppet` renders a transparent, borderless, always-on-top `SDL3` window with click-through hit-testing, frameless resizing, cursor eye tracking, hover headpat reactions, and adaptive frame pacing (60, 20, or 0 FPS).
+- **ACP harness integration**: `puppet` connects to `ACP` v1 and v2 sessions over `NDJSON` to drive avatar emotions, speech cadence, and body motion, with optional read-only permission auto-approval.
+- **Embedded WebUI and live configuration**: `puppet` serves an embedded `WebUI` over `HTTP` to switch or upload avatars with hot-reload, preview emotions, and edit `TOML` settings in `~/.config/puppet/config.toml` and `conf.d` drop-ins.
 
 ## Development
 
