@@ -1,10 +1,10 @@
 # puppet
 
-`puppet` is a native `zig` desktop avatar frontend built to display `AIRI` characters for harnesses with `ACP` support, combining `Live2D` and `VRM` rendering with built-in `ACP` v1 and v2 integration while keeping a ~135MB memory footprint at a 2k window size via `SDL3` without bundling a browser runtime, memory store, or embedded inference.
+`puppet` is a native `zig` desktop avatar frontend built to display characters for harnesses with `ACP` support. It is, essentially, a zig port of Project AIRI's Live2D and VRM desktop display with built-in ACP v1- and v2- integration for facial and body movements.
+
+`puppet` has a lower memory footprint (~135MB running at 2k window size) compared to Project AIRI.
 
 ## Usage
-
-`puppet` accepts no command-line arguments and loads configuration from `~/.config/puppet/config.toml` for `WebUI` management.
 
 ```sh
 zig build fetch-live2d
@@ -21,9 +21,6 @@ zig build
 - `ConfigServer`, `ConfigStore`, and `LoadedConfigSet` serve an embedded `HTTP` `WebUI` for configuration and avatar management backed by `~/.config/puppet/config.toml` and drop-in `TOML` files with hot-applied updates.
 
 ## Development
-
-`mise.toml` pins the development toolchain (`zig`, `zls`, `hk`, `strict`, `jactionlint`, and `shellcheck`), while `build.zig.zon` pins `zwanzig` for host-compiled static analysis via `zig build zwanzig`.
-`hk` runs hooks from `hk.pkl` across `pre-commit`, `commit-msg`, and `pre-push`, verifying `zig fmt`, policy rules in `tools/lint.zig`, `prop`-only tests, `zwanzig` rules in `.zwanzig.json`, `strict` documentation checks on `README.md`, Conventional Commits, and full `Debug` and `ReleaseSafe` builds.
 
 ```sh
 mise install
