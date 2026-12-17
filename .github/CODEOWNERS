@@ -1,0 +1,14 @@
+# Require code owner review on compiler, build, linter, hook, CI, and contribution rule configuration
+/build.zig @Somme4096
+/build.zig.zon @Somme4096
+/mise.toml @Somme4096
+/hk.pkl @Somme4096
+/.hkrc.pkl @Somme4096
+/strict.toml @Somme4096
+/.zwanzig.json @Somme4096
+/tools/ @Somme4096
+/src/prop.zig @Somme4096
+/AGENTS.md @Somme4096
+/.gitignore @Somme4096
+/.gitattributes @Somme4096
+/.github/ @Somme4096

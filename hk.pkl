@@ -1,7 +1,7 @@
 amends "hk:/Config.pkl"
 import "hk:/Builtins.pkl"
 
-local checks = new Mapping<String, Step> {
+local function buildChecks(always_full: Boolean): Mapping<String, Step> = new Mapping<String, Step> {
   ["zig-fmt"] {
     glob = List("*.zig", "*.zig.zon")
     check = "zig fmt --check {{files}}"
@@ -15,12 +15,35 @@ local checks = new Mapping<String, Step> {
     depends = List("repo-lint")
     check = "zig build test"
   }
+  ["zwanzig"] {
+    depends = List("zig-test")
+    when (!always_full) {
+      glob = List("*.zig", "*.zig.zon", ".zwanzig.json")
+    }
+    check = "zig build zwanzig"
+  }
   ["strict-readme"] {
     check = "strict check --repo . --deny-warnings README.md"
   }
   ["hk-validate"] {
-    glob = List("hk.pkl")
+    when (!always_full) {
+      glob = List("hk.pkl")
+    }
     check = "hk validate --deny-warnings"
+  }
+  ["jactionlint"] = Builtins.jactionlint
+  ["check-merge-conflict"] = Builtins.check_merge_conflict
+  ["check-added-large-files"] = Builtins.check_added_large_files
+  ["check-case-conflict"] = Builtins.check_case_conflict
+  when (always_full) {
+    ["zig-build"] {
+      depends = List("zwanzig")
+      check = "zig build"
+    }
+    ["zig-build-release-safe"] {
+      depends = List("zig-build")
+      check = "zig build -Doptimize=ReleaseSafe"
+    }
   }
 }
 
@@ -28,7 +51,10 @@ hooks {
   ["pre-commit"] {
     fix = true
     stash = "git"
-    steps = checks
+    steps = buildChecks(false)
+  }
+  ["pre-push"] {
+    steps = buildChecks(true)
   }
   ["commit-msg"] {
     steps {
@@ -39,10 +65,10 @@ hooks {
     }
   }
   ["check"] {
-    steps = checks
+    steps = buildChecks(false)
   }
   ["fix"] {
     fix = true
-    steps = checks
+    steps = buildChecks(false)
   }
 }

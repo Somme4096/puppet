@@ -82,6 +82,20 @@ pub fn build(b: *std.Build) void {
     run_lint.addPassthruArgs();
     lint_step.dependOn(&run_lint.step);
 
+    const zwanzig_step = b.step("zwanzig", "Run Zwanzig static analysis");
+    const host_target = b.resolveTargetQuery(.{
+        .abi = if (builtin.os.tag == .linux) .gnu else null,
+    });
+    if (b.lazyDependency("zwanzig", .{
+        .target = host_target,
+        .optimize = .ReleaseFast,
+    })) |zwanzig_dep| {
+        const run_zwanzig = b.addRunArtifact(zwanzig_dep.artifact("zwanzig"));
+        run_zwanzig.addPassthruArgs();
+        run_zwanzig.addArgs(&.{ "src", "tools", "build.zig" });
+        zwanzig_step.dependOn(&run_zwanzig.step);
+    }
+
     const fetch_live2d_exe = b.addExecutable(.{
         .name = "puppet-fetch-live2d",
         .root_module = b.createModule(.{

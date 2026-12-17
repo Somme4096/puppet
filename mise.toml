@@ -1,6 +1,8 @@
 [tools]
 "github:Somme4096/strict" = "latest"
 hk = "latest"
+jactionlint = "latest"
+shellcheck = "latest"
 zig = "0.17.1"
 zls = "0.17.0"
 
@@ -15,6 +17,9 @@ run = "zig build test"
 
 [tasks.lint]
 run = "zig build lint"
+
+[tasks.zwanzig]
+run = "zig build zwanzig"
 
 [tasks.check]
 run = "hk check --all"

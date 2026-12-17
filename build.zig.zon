@@ -8,6 +8,11 @@
             .url = "git+https://github.com/sam701/zig-toml#9a208ed4793f7eed243194aa8e189265dd9e8f74",
             .hash = "toml-0.3.0-bV14BZeoAQAoEGgc6JzRDesbSETw5kcVEABQdwZzha8J",
         },
+        .zwanzig = .{
+            .url = "https://github.com/forketyfork/zwanzig/archive/refs/tags/v0.18.0.tar.gz",
+            .hash = "zwanzig-0.18.0-oiXZlsybGwC0uweFOM7UeXeAUzIZGjA9X-4ASqOte78l",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

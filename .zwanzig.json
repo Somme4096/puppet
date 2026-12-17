@@ -1,0 +1,13 @@
+{
+  "disabled_rules": [
+    "divide-by-zero-engine",
+    "empty-catch-engine",
+    "identifier-style",
+    "optional-unwrap",
+    "sentinel-alloc",
+    "stack-escape-engine",
+    "swallowed-error",
+    "unused-decl",
+    "unused-parameter"
+  ]
+}
