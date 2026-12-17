@@ -12,6 +12,10 @@ zig build
 ./zig-out/bin/puppet
 ```
 
+```text
+puppet started: webui=http://127.0.0.1:4173 model=live2d (assets/live2d/Hiyori/Hiyori.model3.json) window=340x450
+```
+
 ## Features
 
 - **Live2D and VRM avatars**: `puppet` displays `Live2D` models (`.model3.json`, `.motion3.json`, `.exp3.json`, and the `Hiyori` sample via `CubismCore`) and `VRM` 0.0 and 1.0 `.glb` models with spring physics, auto-blinking, eye saccades, idle breathing, and lip-sync cadence.

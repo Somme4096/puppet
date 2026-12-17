@@ -25,11 +25,35 @@ pub fn main(init: std.process.Init) !void {
     try runDesktop(gpa, io, init.environ_map);
 }
 
-fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+fn printStream(io: std.Io, file: std.Io.File, comptime fmt: []const u8, args: anytype) !void {
     var buf: [4096]u8 = undefined;
-    var w: std.Io.File.Writer = .init(.stderr(), io, &buf);
+    var w: std.Io.File.Writer = .init(file, io, &buf);
     try w.interface.print(fmt, args);
     try w.interface.flush();
+}
+
+fn printStdout(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    return printStream(io, .stdout(), fmt, args);
+}
+
+fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
+    return printStream(io, .stderr(), fmt, args);
+}
+
+pub fn formatStartupStatusAlloc(
+    gpa: std.mem.Allocator,
+    webui_url: []const u8,
+    model_kind: puppet.core.avatar.AvatarModelType,
+    model_path: []const u8,
+    window_width: u32,
+    window_height: u32,
+) ![]u8 {
+    const shown_path = if (model_path.len > 0) model_path else "procedural";
+    return std.fmt.allocPrint(
+        gpa,
+        "puppet started: webui={s} model={s} ({s}) window={d}x{d}\n",
+        .{ webui_url, @tagName(model_kind), shown_path, window_width, window_height },
+    );
 }
 
 fn openUrlInBrowser(io: std.Io, url: []const u8) void {
@@ -238,16 +262,27 @@ fn runDesktop(
     });
     defer config_server.deinit();
 
-    if (config_server.port != rt.settings.web.port) {
-        if (config_server.urlAlloc(gpa)) |url| {
-            defer gpa.free(url);
+    if (config_server.urlAlloc(gpa)) |url| {
+        defer gpa.free(url);
+        if (formatStartupStatusAlloc(
+            gpa,
+            url,
+            rt.active_model_kind,
+            rt.activeModelPath(),
+            app.settings.window.width,
+            app.settings.window.height,
+        )) |line| {
+            defer gpa.free(line);
+            printStdout(io, "{s}", .{line}) catch {};
+        } else |_| {}
+        if (config_server.port != rt.settings.web.port) {
             printStderr(
                 io,
                 "puppet web server bound to {s} (configured port {d} was already in use)\n",
                 .{ url, rt.settings.web.port },
             ) catch {};
-        } else |_| {}
-    }
+        }
+    } else |_| {}
 
     if (rt.settings.web.open_browser) {
         if (config_server.urlAlloc(gpa)) |url| {
@@ -415,6 +450,31 @@ test "validateZeroCliArgs accepts empty invocation and rejects all command-line 
             };
             const pick = rejected[smith.valueRangeAtMost(u8, 0, @intCast(rejected.len - 1))];
             try std.testing.expectError(error.CliNotSupported, validateZeroCliArgs(pick));
+        }
+    }.property, .{});
+}
+
+test "formatStartupStatusAlloc includes webui address, model kind, path, and window size" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const port = smith.valueRangeAtMost(u16, 1024, 65535);
+            const width = smith.valueRangeAtMost(u32, 160, 3840);
+            const height = smith.valueRangeAtMost(u32, 160, 2160);
+            const kind = smith.value(puppet.core.avatar.AvatarModelType);
+            const use_empty_path = smith.value(bool);
+            const model_path = if (use_empty_path) "" else "assets/live2d/Hiyori/Hiyori.model3.json";
+
+            const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{port});
+            defer gpa.free(url);
+
+            const line = try formatStartupStatusAlloc(gpa, url, kind, model_path, width, height);
+            defer gpa.free(line);
+
+            try std.testing.expect(std.mem.indexOf(u8, line, url) != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, @tagName(kind)) != null);
+            try std.testing.expect(std.mem.indexOf(u8, line, if (use_empty_path) "procedural" else model_path) != null);
+            try std.testing.expect(std.mem.endsWith(u8, line, "\n"));
         }
     }.property, .{});
 }
