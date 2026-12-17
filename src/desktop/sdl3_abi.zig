@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
+const DynLib = @import("../core/mod.zig").dynlib.DynLib;
 
 pub const SDL_InitFlags = u32;
 pub const SDL_WindowFlags = u64;
@@ -473,7 +474,7 @@ pub const OpenError = error{
 };
 
 pub const Library = struct {
-    dyn: std.DynLib,
+    dyn: DynLib,
     syms: Symbols,
     gpu: GpuSymbols,
 
@@ -532,7 +533,7 @@ pub const Library = struct {
 };
 
 fn tryOpenPath(path: []const u8) OpenError!Library {
-    var dyn = std.DynLib.open(path) catch return error.LibraryNotFound;
+    var dyn = DynLib.open(path) catch return error.LibraryNotFound;
     errdefer dyn.close();
 
     var syms: Symbols = undefined;

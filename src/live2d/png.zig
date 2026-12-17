@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
+const DynLib = @import("../core/mod.zig").dynlib.DynLib;
 
 pub const DecodeError = error{
     InvalidPngSignature,
@@ -79,7 +80,7 @@ fn getSystemZlib() ?*const ZlibApi {
                     else => &.{},
                 };
                 for (candidates) |cand| {
-                    var dyn = std.DynLib.open(cand) catch continue;
+                    var dyn = DynLib.open(cand) catch continue;
                     const ver = dyn.lookup(*const fn () callconv(.c) [*:0]const u8, "zlibVersion") orelse {
                         dyn.close();
                         continue;

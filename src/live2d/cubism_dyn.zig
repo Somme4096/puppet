@@ -1,6 +1,7 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
+const DynLib = @import("../core/mod.zig").dynlib.DynLib;
 
 extern "c" fn fflush(stream: ?*anyopaque) c_int;
 extern "c" fn close(fd: c_int) c_int;
@@ -164,7 +165,7 @@ fn reviveMocSilently(api: *const Api, address: *anyopaque, size: u32) ?*CsmMoc {
 }
 
 pub const Library = struct {
-    dynlib: std.DynLib,
+    dynlib: DynLib,
     api: Api,
 
     pub fn open(explicit_path: ?[]const u8, diagnostics: ?*LoadDiagnostics) LoadError!Library {
@@ -174,11 +175,11 @@ pub const Library = struct {
             out.* = diag;
         };
 
-        var opened: ?std.DynLib = null;
+        var opened: ?DynLib = null;
         if (explicit_path) |path| {
             if (path.len > 0) {
                 diag.attempted_count += 1;
-                if (std.DynLib.open(path)) |lib| {
+                if (DynLib.open(path)) |lib| {
                     opened = lib;
                 } else |_| {
                     diag.status = .library_not_found;
@@ -190,7 +191,7 @@ pub const Library = struct {
         if (opened == null) {
             for (default_library_candidates) |candidate| {
                 diag.attempted_count += 1;
-                if (std.DynLib.open(candidate)) |lib| {
+                if (DynLib.open(candidate)) |lib| {
                     opened = lib;
                     break;
                 } else |_| {}
@@ -228,7 +229,7 @@ pub const Library = struct {
 };
 
 fn resolveSymbol(
-    lib: *std.DynLib,
+    lib: *DynLib,
     comptime T: type,
     comptime name: [:0]const u8,
     diag: *LoadDiagnostics,
@@ -239,7 +240,7 @@ fn resolveSymbol(
     };
 }
 
-fn resolveApi(lib: *std.DynLib, diag: *LoadDiagnostics) LoadError!Api {
+fn resolveApi(lib: *DynLib, diag: *LoadDiagnostics) LoadError!Api {
     return .{
         .csmGetVersion = try resolveSymbol(lib, *const fn () callconv(.c) CsmVersion, "csmGetVersion", diag),
         .csmGetLatestMocVersion = lib.lookup(*const fn () callconv(.c) u32, "csmGetLatestMocVersion"),
