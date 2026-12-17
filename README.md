@@ -2,8 +2,14 @@
 
 `puppet` is a native `zig` desktop avatar frontend built to display characters for harnesses with `ACP` support. 
 
-This application is, essentially, a zig port of [Project Airi](https://github.com/moeru-ai/airi.git)
-'s Live2D and VRM desktop display with built-in ACP v1 and v2 integration for facial and body movements.
+This application is essentially a zig port of [Project Airi](https://github.com/moeru-ai/airi.git)
+'s Live2D and VRM desktop display with built-in ACP v1- & v2- integration for facial and body movements.
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/79ceef68-0c32-45c4-a739-d73e631af321" alt="Dashboard screenshot" width="600" />
+  <br />
+  <sub>fig.1: A puppet instance, with Mayoi Live2D skin by Bilibili@Yuri幽里_official. <br /> For demonstration purposes only. The application does not come with Mayoi or any other third-party skins. </sub>
+</p>
 
 ## Features
 
@@ -35,9 +41,8 @@ zig build -Doptimize=ReleaseSafe
 ## Usage
 
 ```console
-$ zig build fetch-live2d # for default `Hiyori` avatar
-$ zig build
-$ ./zig-out/bin/puppet
+
+$ puppet
 
     ____  __  ______  ____  ____________
    / __ \/ / / / __ \/ __ \/ ____/_  __/
