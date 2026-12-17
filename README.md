@@ -25,10 +25,10 @@ WebUI launched at http://127.0.0.1:4173
 
 ## Features
 
-- **Live2D and VRM avatars**: `puppet` displays `Live2D` models (`.model3.json`, `.motion3.json`, `.exp3.json`, and the `Hiyori` sample via `CubismCore`) and `VRM` 0.0 and 1.0 `.glb` models with spring physics, auto-blinking, eye saccades, idle breathing, and lip-sync cadence.
-- **Interactive desktop overlay**: `puppet` renders a transparent, borderless, always-on-top `SDL3` window with click-through hit-testing, frameless resizing, cursor eye tracking, hover headpat reactions, and adaptive frame pacing (60, 20, or 0 FPS).
-- **ACP harness integration**: `puppet` connects to `ACP` v1 and v2 sessions over `NDJSON` to drive avatar emotions, speech cadence, and body motion, with optional read-only permission auto-approval.
-- **Embedded WebUI and live configuration**: `puppet` serves an embedded `WebUI` over `HTTP` to switch or upload avatars with hot-reload, preview emotions, and edit `TOML` settings in `~/.config/puppet/config.toml` and `conf.d` drop-ins.
+- `Live2D` and `VRM` avatar rendering (`.model3.json`, `.motion3.json`, `.exp3.json`, `Hiyori` via `CubismCore`, and `VRM` 0.0 and 1.0 `.glb` models with spring physics, auto-blinking, eye saccades, idle breathing, and lip-sync cadence)
+- Transparent, borderless, always-on-top `SDL3` desktop overlay with click-through hit-testing, frameless resizing, cursor eye tracking, hover headpat reactions, and adaptive frame pacing (60, 20, or 0 FPS)
+- `ACP` v1 and v2 session integration over `NDJSON` for avatar expressions, speech cadence, body motion, and optional read-only permission auto-approval
+- Embedded `HTTP` `WebUI` for hot-reloaded `Live2D` and `VRM` avatar uploads, emotion previews, and `TOML` configuration (`~/.config/puppet/config.toml` and `conf.d` drop-ins)
 
 ## Development
 
