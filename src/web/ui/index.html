@@ -4,179 +4,180 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>puppet</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=9" />
 </head>
 <body>
   <main class="sheet">
-    <section class="block">
-      <p class="lead">
-        Choose an active character skin, or upload a Live2D archive, folder, or VRM model into
-        <code>~/.config/puppet/</code>.
-      </p>
-
-      <div class="drawer-card">
-        <div class="avatar-drawer" id="avatar-drawer" role="list">
-          <div class="upload-tile" id="upload-tile" role="listitem">
-            <button type="button" class="upload-main" id="upload-file-btn">
-              <span class="upload-plus" aria-hidden="true">+</span>
-              <span class="upload-title" id="upload-label">Upload avatar</span>
-              <span class="upload-hint">.zip · .vrm · .glb</span>
-            </button>
-            <button type="button" class="upload-folder-btn" id="upload-folder-btn">
-              Upload Live2D folder
-            </button>
-            <input type="file" id="file-input" accept=".vrm,.glb,.zip" hidden />
-            <input type="file" id="folder-input" webkitdirectory directory multiple hidden />
-          </div>
-          <div class="avatar-track" id="avatar-track"></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="block">
-      <p class="lead">
-        Frame the character on screen and configure desktop surface transparency.
-      </p>
-
-      <div class="card">
-        <div class="grid-two">
-          <label class="slider-row">
-            <span class="slider-head"><span>Scale</span><output id="out-scale">1.00×</output></span>
-            <input type="range" min="0.25" max="3.0" step="0.05" data-num="model.scale" />
-          </label>
-          <label class="slider-row">
-            <span class="slider-head"><span>Opacity</span><output id="out-opacity">1.00</output></span>
-            <input type="range" min="0.10" max="1.00" step="0.02" data-num="window.opacity" />
-          </label>
-        </div>
-
-        <div class="grid-two">
-          <label class="field">
-            <span class="field-label">Window Width</span>
-            <input type="number" min="160" max="3840" step="10" class="text-input" data-int="window.width" />
-          </label>
-          <label class="field">
-            <span class="field-label">Window Height</span>
-            <input type="number" min="160" max="2160" step="10" class="text-input" data-int="window.height" />
-          </label>
-        </div>
-
-        <div class="toggle-grid">
-          <label class="toggle-row">
-            <span>Always on Top</span>
-            <input type="checkbox" class="switch" data-bool="window.always_on_top" />
-          </label>
-          <label class="toggle-row">
-            <span>Click-Through</span>
-            <input type="checkbox" class="switch" data-bool="window.click_through" />
-          </label>
-          <label class="toggle-row">
-            <span>Borderless</span>
-            <input type="checkbox" class="switch" data-bool="window.borderless" />
-          </label>
-        </div>
-      </div>
-    </section>
-
-    <section class="block">
-      <p class="lead">
-        Toggle autonomous gaze, posture motion, frame pacing, and expression previews.
-      </p>
-
-      <div class="card">
-        <div class="toggle-grid">
-          <label class="toggle-row">
-            <span>Auto Blink</span>
-            <input type="checkbox" class="switch" data-bool="motion.auto_blink" />
-          </label>
-          <label class="toggle-row">
-            <span>Cursor Gaze</span>
-            <input type="checkbox" class="switch" data-bool="motion.cursor_tracking" />
-          </label>
-          <label class="toggle-row">
-            <span>Idle Breathing</span>
-            <input type="checkbox" class="switch" data-bool="motion.idle_breathing" />
-          </label>
-          <label class="toggle-row">
-            <span>Posture Motion</span>
-            <input type="checkbox" class="switch" data-bool="motion.magic_enabled" />
-          </label>
-          <label class="toggle-row">
-            <span>Lip-Sync</span>
-            <input type="checkbox" class="switch" data-bool="motion.lipsync_enabled" />
-          </label>
-          <label class="toggle-row">
-            <span>Pause When Occluded</span>
-            <input type="checkbox" class="switch" data-bool="performance.pause_when_occluded" />
-          </label>
-        </div>
-
-        <div class="grid-two">
-          <label class="slider-row">
-            <span class="slider-head"><span>Active FPS</span><output id="out-active-fps">60</output></span>
-            <input type="range" min="15" max="144" step="5" data-int="performance.active_fps" />
-          </label>
-          <label class="slider-row">
-            <span class="slider-head"><span>Idle FPS</span><output id="out-idle-fps">20</output></span>
-            <input type="range" min="1" max="60" step="1" data-int="performance.idle_fps" />
-          </label>
-        </div>
-
-        <div class="pill-row" id="emotion-pills">
-          <button type="button" class="pill" data-emotion="neutral">Neutral</button>
-          <button type="button" class="pill" data-emotion="happy">Happy</button>
-          <button type="button" class="pill" data-emotion="curious">Curious</button>
-          <button type="button" class="pill" data-emotion="think">Think</button>
-          <button type="button" class="pill" data-emotion="question">Question</button>
-          <button type="button" class="pill" data-emotion="surprised">Surprised</button>
-          <button type="button" class="pill" data-emotion="awkward">Awkward</button>
-          <button type="button" class="pill" data-emotion="sad">Sad</button>
-          <button type="button" class="pill" data-emotion="angry">Angry</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="block">
-      <p class="lead">
-        Attach an ACP agent command and manage the running desktop session.
-      </p>
-
-      <div class="card">
-        <div class="grid-two">
-          <label class="field">
-            <span class="field-label">Agent Command</span>
-            <input type="text" class="text-input" data-str="acp.command" placeholder="agy acp" />
-          </label>
-          <label class="field">
-            <span class="field-label">Working Directory</span>
-            <input type="text" class="text-input" data-str="acp.cwd" placeholder="Current directory" />
-          </label>
-        </div>
-
-        <div class="toggle-grid">
-          <label class="toggle-row">
-            <span>Enable ACP Subprocess</span>
-            <input type="checkbox" class="switch" data-bool="acp.enabled" />
-          </label>
-          <label class="toggle-row">
-            <span>Auto-Approve Read-Only Tools</span>
-            <input type="checkbox" class="switch" data-bool="acp.auto_approve_readonly" />
-          </label>
-        </div>
-
-        <div class="status-actions">
-          <span class="status-line" id="status-line">Synchronized with config.toml</span>
-          <div class="action-group">
-            <button type="button" class="btn" id="act-reset-view">Reset Framing</button>
-            <button type="button" class="btn" id="act-reload">Reload</button>
-            <button type="button" class="btn" id="act-reset-config">Defaults</button>
-            <button type="button" class="btn btn-strong" id="act-shutdown">Shut Down</button>
+    <div class="widget-group">
+      <details class="callout" open>
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">1.</span> Avatar</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body callout-body-flush">
+          <div class="avatar-drawer" id="avatar-drawer" role="list">
+            <div class="upload-tile" id="upload-tile" role="listitem">
+              <button type="button" class="upload-main" id="upload-file-btn">
+                <span class="upload-plus" aria-hidden="true">+</span>
+                <span class="upload-title" id="upload-label">Add avatar</span>
+              </button>
+              <input type="file" id="file-input" accept=".vrm,.glb,.zip" hidden />
+            </div>
+            <div class="avatar-track" id="avatar-track"></div>
           </div>
         </div>
+      </details>
+
+      <details class="callout">
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">2.</span> Expression</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body">
+          <div class="rows">
+            <label class="row row-toggle">
+              <span class="row-label">Auto Blink</span>
+              <input type="checkbox" class="switch" data-bool="motion.auto_blink" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Cursor Gaze</span>
+              <input type="checkbox" class="switch" data-bool="motion.cursor_tracking" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Idle Breathing</span>
+              <input type="checkbox" class="switch" data-bool="motion.idle_breathing" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Posture Motion</span>
+              <input type="checkbox" class="switch" data-bool="motion.magic_enabled" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Lip-Sync</span>
+              <input type="checkbox" class="switch" data-bool="motion.lipsync_enabled" />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <details class="callout">
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">3.</span> Window</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body">
+          <div class="rows">
+            <div class="row">
+              <label class="row-label" for="inp-scale">Scale</label>
+              <div class="row-control">
+                <input id="inp-scale" type="range" min="0.25" max="3.0" step="0.05" data-num="model.scale" />
+                <output class="row-value" id="out-scale">1.00</output>
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-opacity">Opacity</label>
+              <div class="row-control">
+                <input id="inp-opacity" type="range" min="0.10" max="1.00" step="0.02" data-num="window.opacity" />
+                <output class="row-value" id="out-opacity">1.00</output>
+              </div>
+            </div>
+
+            <label class="row row-toggle">
+              <span class="row-label">Always on Top</span>
+              <input type="checkbox" class="switch" data-bool="window.always_on_top" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Click-Through</span>
+              <input type="checkbox" class="switch" data-bool="window.click_through" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Borderless</span>
+              <input type="checkbox" class="switch" data-bool="window.borderless" />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <details class="callout">
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">4.</span> Performance</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body">
+          <div class="rows">
+            <div class="row">
+              <label class="row-label" for="inp-active-fps">Active FPS</label>
+              <div class="row-control">
+                <input id="inp-active-fps" type="range" min="15" max="144" step="5" data-int="performance.active_fps" />
+                <output class="row-value" id="out-active-fps">60</output>
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-idle-fps">Idle FPS</label>
+              <div class="row-control">
+                <input id="inp-idle-fps" type="range" min="1" max="60" step="1" data-int="performance.idle_fps" />
+                <output class="row-value" id="out-idle-fps">20</output>
+              </div>
+            </div>
+
+            <label class="row row-toggle">
+              <span class="row-label">Pause When Occluded</span>
+              <input type="checkbox" class="switch" data-bool="performance.pause_when_occluded" />
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <details class="callout">
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">5.</span> ACP</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body">
+          <div class="rows">
+            <label class="row row-toggle">
+              <span class="row-label">Enable ACP</span>
+              <input type="checkbox" class="switch" data-bool="acp.enabled" />
+            </label>
+
+            <label class="row row-toggle">
+              <span class="row-label">Auto-Approve Read-Only</span>
+              <input type="checkbox" class="switch" data-bool="acp.auto_approve_readonly" />
+            </label>
+
+            <div class="row">
+              <label class="row-label" for="inp-acp-command">Command</label>
+              <div class="row-control">
+                <input id="inp-acp-command" type="text" class="text-input text-input-wide" data-str="acp.command" placeholder="agy acp" />
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-acp-cwd">Working Directory</label>
+              <div class="row-control">
+                <input id="inp-acp-cwd" type="text" class="text-input text-input-wide" data-str="acp.cwd" placeholder="Current directory" />
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="bottom-bar">
+      <div class="action-group">
+        <button type="button" class="btn" id="act-reload">Reload</button>
+        <button type="button" class="btn btn-strong" id="act-save">Save</button>
       </div>
-    </section>
+    </div>
   </main>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=2"></script>
 </body>
 </html>

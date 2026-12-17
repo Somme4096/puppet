@@ -995,7 +995,12 @@ fn isSpaRoutePath(rel_path: []const u8) bool {
 }
 
 pub fn cacheControlForPath(rel_path: []const u8) []const u8 {
-    if (std.mem.eql(u8, rel_path, "index.html")) return "no-cache";
+    if (std.mem.eql(u8, rel_path, "index.html") or
+        std.mem.eql(u8, rel_path, "styles.css") or
+        std.mem.eql(u8, rel_path, "app.js"))
+    {
+        return "no-cache";
+    }
     return "public, max-age=31536000, immutable";
 }
 
@@ -1304,7 +1309,7 @@ test "ConfigServer serves embedded Vanilla ESM WebUI and avatar drawer upload/se
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
             try std.testing.expect(std.mem.indexOf(u8, root_page.body, "id=\"upload-tile\"") != null);
-            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "src=\"/app.js\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "src=\"/app.js") != null);
 
             var css_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/styles.css", null, null);
             defer css_resp.deinit(gpa);

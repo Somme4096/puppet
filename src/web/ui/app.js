@@ -1,35 +1,26 @@
 const state = {
   settings: null,
-  status: null,
   avatars: [],
   revision: 0,
   saveTimer: null,
   saving: false,
   uploading: false,
   pendingSave: false,
-  lastActionNote: "",
-  lastActionUntil: 0,
 };
 
 const el = {
   drawer: document.getElementById("avatar-drawer"),
   uploadTile: document.getElementById("upload-tile"),
   uploadFileBtn: document.getElementById("upload-file-btn"),
-  uploadFolderBtn: document.getElementById("upload-folder-btn"),
   uploadLabel: document.getElementById("upload-label"),
   fileInput: document.getElementById("file-input"),
-  folderInput: document.getElementById("folder-input"),
   avatarTrack: document.getElementById("avatar-track"),
   outScale: document.getElementById("out-scale"),
   outOpacity: document.getElementById("out-opacity"),
   outActiveFps: document.getElementById("out-active-fps"),
   outIdleFps: document.getElementById("out-idle-fps"),
-  emotionPills: document.getElementById("emotion-pills"),
-  statusLine: document.getElementById("status-line"),
-  btnResetView: document.getElementById("act-reset-view"),
   btnReload: document.getElementById("act-reload"),
-  btnResetConfig: document.getElementById("act-reset-config"),
-  btnShutdown: document.getElementById("act-shutdown"),
+  btnSave: document.getElementById("act-save"),
 };
 
 function getByPath(obj, path) {
@@ -49,34 +40,12 @@ function setByPath(obj, path, value) {
   cur[parts[parts.length - 1]] = value;
 }
 
-function setStatusNote(message, durationMs = 2600) {
-  state.lastActionNote = message;
-  state.lastActionUntil = Date.now() + durationMs;
-  renderStatusLine();
-}
-
-function renderStatusLine() {
-  if (!el.statusLine) return;
-  if (state.uploading) {
-    el.statusLine.textContent = state.lastActionNote || "Uploading avatar into ~/.config/puppet/...";
-    return;
-  }
-  if (state.saving) {
-    el.statusLine.textContent = "Writing config.toml...";
-    return;
-  }
-  if (state.lastActionNote && Date.now() < state.lastActionUntil) {
-    el.statusLine.textContent = state.lastActionNote;
-    return;
-  }
-  const st = state.status;
-  if (st) {
-    const fps = typeof st.fps === "number" ? `${Math.round(st.fps)} fps` : "0 fps";
-    const emo = st.emotion || "neutral";
-    el.statusLine.textContent = `config.toml · rev ${state.revision} · ${fps} · ${emo}`;
-  } else {
-    el.statusLine.textContent = `Synchronized with config.toml · rev ${state.revision}`;
-  }
+function flashButtonLabel(btn, tempLabel, baseLabel, durationMs = 1200) {
+  if (!btn) return;
+  btn.textContent = tempLabel;
+  setTimeout(() => {
+    btn.textContent = baseLabel;
+  }, durationMs);
 }
 
 async function apiJson(url, options = {}) {
@@ -100,7 +69,7 @@ async function apiJson(url, options = {}) {
 function syncOutputs(settings) {
   if (!settings) return;
   if (el.outScale) {
-    el.outScale.textContent = `${Number(settings.model?.scale ?? 1).toFixed(2)}×`;
+    el.outScale.textContent = Number(settings.model?.scale ?? 1).toFixed(2);
   }
   if (el.outOpacity) {
     el.outOpacity.textContent = Number(settings.window?.opacity ?? 1).toFixed(2);
@@ -110,14 +79,6 @@ function syncOutputs(settings) {
   }
   if (el.outIdleFps) {
     el.outIdleFps.textContent = String(settings.performance?.idle_fps ?? 20);
-  }
-}
-
-function syncEmotionPills(activeEmotion) {
-  if (!el.emotionPills || !activeEmotion) return;
-  const target = String(activeEmotion).toLowerCase();
-  for (const btn of el.emotionPills.querySelectorAll("[data-emotion]")) {
-    btn.classList.toggle("active", btn.dataset.emotion === target);
   }
 }
 
@@ -160,11 +121,6 @@ function applyConfigEnvelope(envelope) {
     state.settings = envelope.settings;
     populateControls(state.settings);
   }
-  if (envelope.status) {
-    state.status = envelope.status;
-    syncEmotionPills(state.status.emotion);
-  }
-  renderStatusLine();
 }
 
 function applyAvatarsEnvelope(envelope) {
@@ -180,7 +136,6 @@ function applyAvatarsEnvelope(envelope) {
     populateControls(state.settings);
   }
   renderAvatarTrack();
-  renderStatusLine();
 }
 
 function renderAvatarTrack() {
@@ -214,7 +169,7 @@ function renderAvatarTrack() {
 
     const badgeSpan = document.createElement("span");
     badgeSpan.className = "avatar-badge";
-    badgeSpan.textContent = item.kind === "vrm" ? "VRM" : "LIVE2D";
+    badgeSpan.textContent = item.kind === "vrm" ? "vrm" : "live2d";
 
     meta.append(nameSpan, badgeSpan);
     card.append(thumbWrap, meta);
@@ -228,14 +183,14 @@ function renderAvatarTrack() {
       removeBtn.textContent = "×";
       removeBtn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        deleteAvatar(item.id, item.name);
+        deleteAvatar(item.id);
       });
       card.appendChild(removeBtn);
     }
 
     const activate = () => {
       if (!item.active) {
-        selectAvatar(item.id, item.name);
+        selectAvatar(item.id);
       }
     };
     card.addEventListener("click", activate);
@@ -250,7 +205,7 @@ function renderAvatarTrack() {
   }
 }
 
-async function selectAvatar(id, label) {
+async function selectAvatar(id) {
   try {
     const env = await apiJson("/api/avatars/select", {
       method: "POST",
@@ -258,37 +213,32 @@ async function selectAvatar(id, label) {
       body: JSON.stringify({ id }),
     });
     applyAvatarsEnvelope(env);
-    setStatusNote(`Selected ${label || "avatar"}`);
   } catch (err) {
-    setStatusNote(`Select failed: ${err.message}`, 4000);
+    console.error("Select failed:", err);
   }
 }
 
-async function deleteAvatar(id, label) {
+async function deleteAvatar(id) {
   try {
     const env = await apiJson(`/api/avatars?id=${encodeURIComponent(id)}`, {
       method: "DELETE",
     });
     applyAvatarsEnvelope(env);
-    setStatusNote(`Removed ${label || "avatar"}`);
   } catch (err) {
-    setStatusNote(`Remove failed: ${err.message}`, 4000);
+    console.error("Remove failed:", err);
   }
 }
 
-function setUploadingUi(busy, labelText = "Upload avatar") {
+function setUploadingUi(busy, labelText = "Add avatar") {
   state.uploading = busy;
   if (el.uploadLabel) {
     el.uploadLabel.textContent = labelText;
   }
   if (el.uploadFileBtn) el.uploadFileBtn.disabled = busy;
-  if (el.uploadFolderBtn) el.uploadFolderBtn.disabled = busy;
-  renderStatusLine();
 }
 
 async function uploadSingleFile(file) {
   setUploadingUi(true, "Uploading...");
-  setStatusNote(`Uploading ${file.name}...`, 15000);
   try {
     const env = await apiJson(`/api/avatars/upload?name=${encodeURIComponent(file.name)}`, {
       method: "POST",
@@ -296,11 +246,10 @@ async function uploadSingleFile(file) {
       body: file,
     });
     applyAvatarsEnvelope(env);
-    setStatusNote(`Uploaded ${file.name}`);
   } catch (err) {
-    setStatusNote(`Upload failed: ${err.message}`, 5000);
+    console.error("Upload failed:", err);
   } finally {
-    setUploadingUi(false, "Upload avatar");
+    setUploadingUi(false, "Add avatar");
   }
 }
 
@@ -342,10 +291,7 @@ async function uploadFolderEntries(folderName, entries) {
     }))
     .filter(({ relPath }) => !shouldSkipMetadataFile(relPath));
 
-  if (cleanEntries.length === 0) {
-    setStatusNote("Folder contains no uploadable files", 4000);
-    return;
-  }
+  if (cleanEntries.length === 0) return;
 
   const slug = deriveUniqueFolderSlug(folderName);
   setUploadingUi(true, "Uploading...");
@@ -353,7 +299,6 @@ async function uploadFolderEntries(folderName, entries) {
   try {
     for (let i = 0; i < cleanEntries.length; i += 1) {
       const { file, relPath } = cleanEntries[i];
-      setStatusNote(`Uploading ${folderName} (${i + 1}/${cleanEntries.length})...`, 20000);
       const encodedRel = relPath
         .split("/")
         .map((seg) => encodeURIComponent(seg))
@@ -369,11 +314,10 @@ async function uploadFolderEntries(folderName, entries) {
       method: "POST",
     });
     applyAvatarsEnvelope(env);
-    setStatusNote(`Uploaded ${folderName}`);
   } catch (err) {
-    setStatusNote(`Folder upload failed: ${err.message}`, 5000);
+    console.error("Folder upload failed:", err);
   } finally {
-    setUploadingUi(false, "Upload avatar");
+    setUploadingUi(false, "Add avatar");
   }
 }
 
@@ -420,13 +364,13 @@ function scheduleSave() {
 }
 
 async function flushSave() {
-  if (!state.settings) return;
+  if (!state.settings) return false;
   if (state.saving) {
     state.pendingSave = true;
-    return;
+    return false;
   }
   state.saving = true;
-  renderStatusLine();
+  let ok = false;
   try {
     const env = await apiJson("/api/config", {
       method: "PUT",
@@ -434,16 +378,17 @@ async function flushSave() {
       body: JSON.stringify(state.settings),
     });
     applyConfigEnvelope(env);
+    ok = true;
   } catch (err) {
-    setStatusNote(`Save failed: ${err.message}`, 4500);
+    console.error("Save failed:", err);
   } finally {
     state.saving = false;
-    renderStatusLine();
     if (state.pendingSave) {
       state.pendingSave = false;
       flushSave();
     }
   }
+  return ok;
 }
 
 function bindControls() {
@@ -487,35 +432,6 @@ function bindControls() {
     });
   }
 
-  if (el.emotionPills) {
-    el.emotionPills.addEventListener("click", async (ev) => {
-      const btn = ev.target.closest("[data-emotion]");
-      if (!btn) return;
-      const emotion = btn.dataset.emotion;
-      syncEmotionPills(emotion);
-      try {
-        await apiJson("/api/runtime/emotion", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ emotion }),
-        });
-        setStatusNote(`Expression: ${emotion}`);
-      } catch (err) {
-        setStatusNote(`Expression failed: ${err.message}`, 3500);
-      }
-    });
-  }
-
-  el.btnResetView?.addEventListener("click", async () => {
-    try {
-      const env = await apiJson("/api/runtime/reset-view", { method: "POST" });
-      applyConfigEnvelope(env);
-      setStatusNote("Reset character framing");
-    } catch (err) {
-      setStatusNote(`Reset failed: ${err.message}`, 3500);
-    }
-  });
-
   el.btnReload?.addEventListener("click", async () => {
     try {
       const [cfgEnv, avEnv] = await Promise.all([
@@ -524,31 +440,20 @@ function bindControls() {
       ]);
       applyConfigEnvelope(cfgEnv);
       applyAvatarsEnvelope(avEnv);
-      setStatusNote("Reloaded config.toml");
+      flashButtonLabel(el.btnReload, "Reloaded", "Reload");
     } catch (err) {
-      setStatusNote(`Reload failed: ${err.message}`, 4000);
+      console.error("Reload failed:", err);
+      flashButtonLabel(el.btnReload, "Failed", "Reload");
     }
   });
 
-  el.btnResetConfig?.addEventListener("click", async () => {
-    try {
-      const cfgEnv = await apiJson("/api/config/reset", { method: "POST" });
-      const avEnv = await apiJson("/api/avatars");
-      applyConfigEnvelope(cfgEnv);
-      applyAvatarsEnvelope(avEnv);
-      setStatusNote("Restored default config.toml");
-    } catch (err) {
-      setStatusNote(`Defaults failed: ${err.message}`, 4000);
+  el.btnSave?.addEventListener("click", async () => {
+    if (state.saveTimer) {
+      clearTimeout(state.saveTimer);
+      state.saveTimer = null;
     }
-  });
-
-  el.btnShutdown?.addEventListener("click", async () => {
-    try {
-      await apiJson("/api/runtime/shutdown", { method: "POST" });
-      setStatusNote("Shutting down puppet runtime...", 10000);
-    } catch (err) {
-      setStatusNote(`Shutdown failed: ${err.message}`, 4000);
-    }
+    const ok = await flushSave();
+    flashButtonLabel(el.btnSave, ok ? "Saved" : "Failed", "Save");
   });
 }
 
@@ -557,34 +462,12 @@ function bindUploadDrawer() {
     if (!state.uploading) el.fileInput?.click();
   });
 
-  el.uploadFolderBtn?.addEventListener("click", () => {
-    if (!state.uploading) el.folderInput?.click();
-  });
-
   el.fileInput?.addEventListener("change", async () => {
     const files = Array.from(el.fileInput.files || []);
     el.fileInput.value = "";
     for (const file of files) {
       await uploadSingleFile(file);
     }
-  });
-
-  el.folderInput?.addEventListener("change", async () => {
-    const files = Array.from(el.folderInput.files || []);
-    el.folderInput.value = "";
-    if (files.length === 0) return;
-
-    const firstRel = (files[0].webkitRelativePath || files[0].name).replace(/\\/g, "/");
-    const rootSeg = firstRel.includes("/") ? firstRel.split("/")[0] : "live2d-skin";
-
-    const entries = files.map((file) => {
-      const rawRel = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
-      const slash = rawRel.indexOf("/");
-      const relPath = slash >= 0 ? rawRel.slice(slash + 1) : rawRel;
-      return { file, relPath };
-    });
-
-    await uploadFolderEntries(rootSeg, entries);
   });
 
   const dropZone = el.drawer || el.uploadTile;
@@ -643,18 +526,6 @@ function bindUploadDrawer() {
   });
 }
 
-async function pollStatus() {
-  if (state.saving || state.uploading) return;
-  try {
-    const st = await apiJson("/api/status");
-    state.status = st;
-    syncEmotionPills(st.emotion);
-    renderStatusLine();
-  } catch {
-    renderStatusLine();
-  }
-}
-
 async function bootstrap() {
   bindControls();
   bindUploadDrawer();
@@ -663,9 +534,8 @@ async function bootstrap() {
     applyConfigEnvelope(cfgEnv);
     applyAvatarsEnvelope(avEnv);
   } catch (err) {
-    setStatusNote(`Connection error: ${err.message}`, 6000);
+    console.error("Bootstrap error:", err);
   }
-  setInterval(pollStatus, 1500);
 }
 
 bootstrap();
