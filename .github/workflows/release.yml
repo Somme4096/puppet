@@ -33,17 +33,8 @@ jobs:
         with:
           cache: false
 
-      - name: Validate hk configuration
-        run: mise x -- hk validate --deny-warnings
-
-      - name: Run hk pre-commit checks
-        run: mise x -- hk run pre-commit --all --check --github-annotations
-
-      - name: Run hk pre-push checks
-        run: mise x -- hk run pre-push --all --check --github-annotations
-
-      - name: Run Zwanzig strict gate
-        run: mise x -- zig build zwanzig
+      - name: Run hk check suite
+        run: mise x -- hk check --all --github-annotations
 
   build:
     name: Build (${{ matrix.asset_suffix }})
