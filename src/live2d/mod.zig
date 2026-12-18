@@ -6,6 +6,7 @@ pub const emotions = @import("emotions.zig");
 pub const eye_tracking = @import("eye_tracking.zig");
 pub const spring = @import("spring.zig");
 pub const model_json = @import("model_json.zig");
+pub const sdk_assets = @import("sdk_assets.zig");
 pub const cubism_dyn = @import("cubism_dyn.zig");
 pub const png = @import("png.zig");
 pub const physics = @import("physics.zig");
@@ -24,6 +25,7 @@ test "live2d submodules integrate end-to-end across model json, emotions, eye tr
                 std.testing.refAllDecls(eye_tracking);
                 std.testing.refAllDecls(spring);
                 std.testing.refAllDecls(model_json);
+                std.testing.refAllDecls(sdk_assets);
                 std.testing.refAllDecls(cubism_dyn);
                 std.testing.refAllDecls(png);
                 std.testing.refAllDecls(physics);

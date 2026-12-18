@@ -189,9 +189,7 @@ function renderAvatarTrack() {
     }
 
     const activate = () => {
-      if (!item.active) {
-        selectAvatar(item.id);
-      }
+      selectAvatar(item.id);
     };
     card.addEventListener("click", activate);
     card.addEventListener("keydown", (ev) => {

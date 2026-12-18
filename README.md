@@ -54,8 +54,14 @@ $ puppet
 
 Starting puppet v0.20.53...
 
-Using Live2D model at /var/home/somme/src/puppet/assets/live2d/Hiyori/Hiyori.model3.json
-Window size 340x450
+Config: /var/home/somme/.config/puppet/config.toml (1 loaded file(s), bootstrapped=false)
+Display: driver=x11, Window size 450x600 at (64, 64), borderless=true, always_on_top=true, click_through=false
+CubismCore: loaded v5.1.0 from /var/home/somme/.local/share/puppet/live2d/libLive2DCubismCore.so (bootstrapped=false)
+Model requested: Live2D ((built-in default Hiyori))
+Model status: outcome=loaded_default_hiyori, textures=2, drawables=129, physics=true, idle_motions=3, expressions=0
+Using Live2D model at /var/home/somme/.local/share/puppet/live2d/Hiyori/Hiyori.model3.json
+Pacer: active=60fps, idle=20fps, idle_timeout=3.0s, pause_occluded=true
+ACP: enabled=true, protocol=auto, running=false, command=(none)
 WebUI launched at http://127.0.0.1:4173
 ```
 

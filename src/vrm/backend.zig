@@ -79,17 +79,33 @@ pub const VrmAvatar = struct {
     }
 
     pub fn deinit(self: *VrmAvatar) void {
-        if (self.spring_world) |*sw| sw.deinit(self.gpa);
-        if (self.asset) |*a| a.deinit();
-        if (self.node_world_matrices.len > 0) self.gpa.free(self.node_world_matrices);
+        self.unloadModel();
         self.projected_triangles.deinit(self.gpa);
         self.emote.deinit(self.gpa);
         self.expression_mgr.deinit(self.gpa);
     }
 
+    pub fn unloadModel(self: *VrmAvatar) void {
+        if (self.spring_world) |*sw| {
+            sw.deinit(self.gpa);
+            self.spring_world = null;
+        }
+        if (self.asset) |*a| {
+            a.deinit();
+            self.asset = null;
+        }
+        if (self.node_world_matrices.len > 0) {
+            self.gpa.free(self.node_world_matrices);
+            self.node_world_matrices = &.{};
+        }
+        self.projected_triangles.clearRetainingCapacity();
+    }
+
     pub fn loadGlb(self: *VrmAvatar, glb_bytes: []const u8) !void {
         var new_asset = try gltf.parseGlb(self.gpa, glb_bytes);
         errdefer new_asset.deinit();
+
+        try validateRenderableMesh(self.gpa, &new_asset);
 
         const new_mats = try self.gpa.alloc(gltf.Mat4, new_asset.nodes.len);
         errdefer self.gpa.free(new_mats);
@@ -310,10 +326,6 @@ pub const VrmAvatar = struct {
             }
         }
 
-        if (self.projected_triangles.items.len == 0) {
-            try self.emitFallbackSilhouette(vw, vh);
-        }
-
         std.mem.sort(ProjectedTriangle, self.projected_triangles.items, {}, compareTriangleDepthDesc);
         return self.projected_triangles.items;
     }
@@ -349,30 +361,6 @@ pub const VrmAvatar = struct {
         });
     }
 
-    fn emitFallbackSilhouette(self: *VrmAvatar, vw: f32, vh: f32) !void {
-        const yaw_off = self.last_pose.head_x * 0.002;
-        const pitch_off = self.last_pose.head_y * 0.002;
-        const hc = gltf.vec3Add(self.hit_spheres[1].center, .{ yaw_off, pitch_off, 0.0 });
-        const bc = self.hit_spheres[2].center;
-
-        try self.appendProjectedTri(
-            gltf.vec3Add(bc, .{ -0.22, -0.25, 0.0 }),
-            gltf.vec3Add(bc, .{ 0.22, -0.25, 0.0 }),
-            gltf.vec3Add(bc, .{ 0.0, 0.25, 0.0 }),
-            .{ 0.32, 0.44, 0.68, 1.0 },
-            vw,
-            vh,
-        );
-        try self.appendProjectedTri(
-            gltf.vec3Add(hc, .{ -0.15, -0.16, 0.0 }),
-            gltf.vec3Add(hc, .{ 0.15, -0.16, 0.0 }),
-            gltf.vec3Add(hc, .{ 0.0, 0.18, 0.0 }),
-            .{ 0.96, 0.84, 0.78, 1.0 },
-            vw,
-            vh,
-        );
-    }
-
     pub fn hitTest(self: *const VrmAvatar, screen_x: f32, screen_y: f32, viewport_w: f32, viewport_h: f32) core.avatar.TouchHitZone {
         var cam = self.camera;
         cam.aspect = @max(1.0, viewport_w) / @max(1.0, viewport_h);
@@ -381,11 +369,39 @@ pub const VrmAvatar = struct {
     }
 };
 
+fn validateRenderableMesh(gpa: std.mem.Allocator, asset: *const gltf.VrmAsset) !void {
+    for (asset.nodes) |node| {
+        const mesh_idx = node.mesh orelse continue;
+        if (mesh_idx >= asset.meshes.len) continue;
+        for (asset.meshes[mesh_idx].primitives) |prim| {
+            const pos_acc = prim.positions_accessor orelse continue;
+            const positions = try asset.readAccessorVec3(gpa, pos_acc);
+            defer gpa.free(positions);
+            if (prim.indices_accessor) |idx_acc| {
+                const indices = try asset.readAccessorIndices(gpa, idx_acc);
+                defer gpa.free(indices);
+                const tri_count = indices.len / 3;
+                for (0..tri_count) |t| {
+                    if (indices[t * 3] < positions.len and
+                        indices[t * 3 + 1] < positions.len and
+                        indices[t * 3 + 2] < positions.len)
+                    {
+                        return;
+                    }
+                }
+            } else if (positions.len >= 3) {
+                return;
+            }
+        }
+    }
+    return error.EmptyVrmMesh;
+}
+
 fn compareTriangleDepthDesc(_: void, a: ProjectedTriangle, b: ProjectedTriangle) bool {
     return a.depth > b.depth;
 }
 
-test "VrmAvatar step produces finite AvatarPoseOutput and handles fallback and GLB assets" {
+test "VrmAvatar step produces finite AvatarPoseOutput and rejects meshless GLB assets" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const gpa = std.testing.allocator;
@@ -410,11 +426,11 @@ test "VrmAvatar step produces finite AvatarPoseOutput and handles fallback and G
             try std.testing.expect(pose.mouth_open >= 0.0 and pose.mouth_open <= 1.0);
 
             const tris = try avatar.projectTriangles(360.0, 480.0);
-            try std.testing.expect(tris.len >= 2);
-            for (tris) |tri| {
-                try std.testing.expect(std.math.isFinite(tri.p0[0]) and std.math.isFinite(tri.p0[1]));
-                try std.testing.expect(std.math.isFinite(tri.depth));
-            }
+            try std.testing.expectEqual(@as(usize, 0), tris.len);
+
+            const empty_glb = try gltf.buildSyntheticGlb(gpa, "{\"asset\":{\"version\":\"2.0\"}}", &.{});
+            defer gpa.free(empty_glb);
+            try std.testing.expectError(error.EmptyVrmMesh, avatar.loadGlb(empty_glb));
         }
     }.property, .{ .trials = 64 });
 }

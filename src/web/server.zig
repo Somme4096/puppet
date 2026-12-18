@@ -1326,20 +1326,38 @@ test "ConfigServer serves embedded Vanilla ESM WebUI and avatar drawer upload/se
             try std.testing.expectEqual(std.http.Status.ok, list_av.status);
             try std.testing.expect(std.mem.indexOf(u8, list_av.body, "\"avatars\":") != null);
 
-            const json_chunk = "{\"asset\":{\"version\":\"2.0\"}} ";
+            var vrm_bin: [36]u8 = undefined;
+            const vrm_verts = [_]f32{ -0.2, 1.2, 0.0, 0.2, 1.2, 0.0, 0.0, 1.55, 0.0 };
+            for (vrm_verts, 0..) |f, i| {
+                std.mem.writeInt(u32, vrm_bin[i * 4 ..][0..4], @bitCast(f), .little);
+            }
+            const json_chunk =
+                "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," ++
+                "\"nodes\":[{\"name\":\"head\",\"mesh\":0}]," ++
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]," ++
+                "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}]," ++
+                "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}";
+            const json_pad = (4 - (json_chunk.len % 4)) % 4;
+            const json_padded_len = json_chunk.len + json_pad;
             var glb: std.ArrayList(u8) = .empty;
             defer glb.deinit(gpa);
             try glb.appendSlice(gpa, "glTF");
             var num_buf: [4]u8 = undefined;
             std.mem.writeInt(u32, &num_buf, 2, .little);
             try glb.appendSlice(gpa, &num_buf);
-            std.mem.writeInt(u32, &num_buf, @intCast(12 + 8 + json_chunk.len), .little);
+            std.mem.writeInt(u32, &num_buf, @intCast(12 + 8 + json_padded_len + 8 + vrm_bin.len), .little);
             try glb.appendSlice(gpa, &num_buf);
-            std.mem.writeInt(u32, &num_buf, @intCast(json_chunk.len), .little);
+            std.mem.writeInt(u32, &num_buf, @intCast(json_padded_len), .little);
             try glb.appendSlice(gpa, &num_buf);
             std.mem.writeInt(u32, &num_buf, 0x4E4F534A, .little);
             try glb.appendSlice(gpa, &num_buf);
             try glb.appendSlice(gpa, json_chunk);
+            for (0..json_pad) |_| try glb.append(gpa, ' ');
+            std.mem.writeInt(u32, &num_buf, vrm_bin.len, .little);
+            try glb.appendSlice(gpa, &num_buf);
+            std.mem.writeInt(u32, &num_buf, 0x004E4942, .little);
+            try glb.appendSlice(gpa, &num_buf);
+            try glb.appendSlice(gpa, &vrm_bin);
 
             var up_vrm = try testHttpRequest(
                 gpa,

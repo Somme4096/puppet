@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
@@ -55,51 +54,8 @@ fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
     return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
 }
 
-fn platformCubismLibName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "libLive2DCubismCore.dylib",
-        .windows => "Live2DCubismCore.dll",
-        else => "libLive2DCubismCore.so",
-    };
-}
-
-fn tryExistingPathAlloc(gpa: std.mem.Allocator, io: std.Io, parts: []const []const u8) ?[]u8 {
-    const joined = std.fs.path.resolve(gpa, parts) catch return null;
-    if (std.Io.Dir.cwd().access(io, joined, .{})) |_| {
-        return joined;
-    } else |_| {
-        gpa.free(joined);
-        return null;
-    }
-}
-
-fn resolveBuiltinLive2dAsset(gpa: std.mem.Allocator, io: std.Io, rel_under_live2d: []const u8) ?[]u8 {
-    if (tryExistingPathAlloc(gpa, io, &.{ "assets", "live2d", rel_under_live2d })) |found| {
-        return found;
-    }
-    if (std.process.executableDirPathAlloc(io, gpa)) |exe_dir| {
-        defer gpa.free(exe_dir);
-        const prefixes = [_][]const []const u8{
-            &.{ exe_dir, "assets", "live2d", rel_under_live2d },
-            &.{ exe_dir, "..", "assets", "live2d", rel_under_live2d },
-            &.{ exe_dir, "..", "..", "assets", "live2d", rel_under_live2d },
-        };
-        for (prefixes) |parts| {
-            if (tryExistingPathAlloc(gpa, io, parts)) |found| return found;
-        }
-    } else |_| {}
-    return null;
-}
-
 pub fn resolveBuiltinHiyoriPathAlloc(gpa: std.mem.Allocator, io: std.Io) ?[]u8 {
-    const candidates = [_][]const u8{
-        "Hiyori/Hiyori.model3.json",
-        "hiyori_pro_zh/runtime/hiyori_pro_t11.model3.json",
-    };
-    for (candidates) |cand| {
-        if (resolveBuiltinLive2dAsset(gpa, io, cand)) |found| return found;
-    }
-    return null;
+    return live2d.sdk_assets.resolveDefaultModelPathAlloc(gpa, io, null);
 }
 
 pub fn sanitizeSlugAlloc(gpa: std.mem.Allocator, raw_name: []const u8) ![]u8 {
@@ -217,14 +173,23 @@ fn uniqueSubdirAlloc(
     return error.InvalidUploadSlug;
 }
 
-fn pathsMatch(gpa: std.mem.Allocator, a: []const u8, b: []const u8) bool {
+fn pathsMatch(gpa: std.mem.Allocator, io: std.Io, a: []const u8, b: []const u8) bool {
     if (a.len == 0 or b.len == 0) return false;
     if (std.mem.eql(u8, a, b)) return true;
-    const ra = std.fs.path.resolve(gpa, &.{a}) catch return false;
-    defer gpa.free(ra);
-    const rb = std.fs.path.resolve(gpa, &.{b}) catch return false;
-    defer gpa.free(rb);
-    return std.mem.eql(u8, ra, rb);
+    if (std.fs.path.resolve(gpa, &.{a})) |ra| {
+        defer gpa.free(ra);
+        if (std.fs.path.resolve(gpa, &.{b})) |rb| {
+            defer gpa.free(rb);
+            if (std.mem.eql(u8, ra, rb)) return true;
+        } else |_| {}
+    } else |_| {}
+
+    const cwd = std.Io.Dir.cwd();
+    const real_a = cwd.realPathFileAlloc(io, a, gpa) catch return false;
+    defer gpa.free(real_a);
+    const real_b = cwd.realPathFileAlloc(io, b, gpa) catch return false;
+    defer gpa.free(real_b);
+    return std.mem.eql(u8, real_a, real_b);
 }
 
 fn lessThanAvatar(_: void, a: AvatarEntry, b: AvatarEntry) bool {
@@ -250,7 +215,7 @@ pub fn listAvatarsAlloc(
     if (resolveBuiltinHiyoriPathAlloc(gpa, io)) |hiyori_path| {
         errdefer gpa.free(hiyori_path);
         const is_active = (active_path.len == 0 and active_settings.kind == .live2d) or
-            pathsMatch(gpa, active_path, hiyori_path);
+            pathsMatch(gpa, io, active_path, hiyori_path);
         const id_s = try gpa.dupe(u8, "builtin:hiyori");
         errdefer gpa.free(id_s);
         const name_s = try gpa.dupe(u8, "Hiyori");
@@ -262,21 +227,6 @@ pub fn listAvatarsAlloc(
             .model_path = hiyori_path,
             .builtin = true,
             .active = is_active,
-        });
-    } else {
-        const id_s = try gpa.dupe(u8, "builtin:procedural");
-        errdefer gpa.free(id_s);
-        const name_s = try gpa.dupe(u8, "Default");
-        errdefer gpa.free(name_s);
-        const path_s = try gpa.dupe(u8, "");
-        errdefer gpa.free(path_s);
-        try items.append(gpa, .{
-            .id = id_s,
-            .name = name_s,
-            .kind = .live2d,
-            .model_path = path_s,
-            .builtin = true,
-            .active = active_path.len == 0,
         });
     }
 
@@ -309,7 +259,7 @@ pub fn listAvatarsAlloc(
             const name_s = try prettyDisplayNameAlloc(gpa, label_source);
             errdefer gpa.free(name_s);
 
-            const is_active = active_settings.kind == .live2d and pathsMatch(gpa, active_path, full_model);
+            const is_active = active_settings.kind == .live2d and pathsMatch(gpa, io, active_path, full_model);
             try items.append(gpa, .{
                 .id = id_s,
                 .name = name_s,
@@ -350,7 +300,7 @@ pub fn listAvatarsAlloc(
             const name_s = try prettyDisplayNameAlloc(gpa, label_source);
             errdefer gpa.free(name_s);
 
-            const is_active = active_settings.kind == .vrm and pathsMatch(gpa, active_path, full_vrm);
+            const is_active = active_settings.kind == .vrm and pathsMatch(gpa, io, active_path, full_vrm);
             try items.append(gpa, .{
                 .id = id_s,
                 .name = name_s,
@@ -842,6 +792,7 @@ fn renderLive2dPortraitRgba(
     gpa: std.mem.Allocator,
     io: std.Io,
     model_path: []const u8,
+    cubism_lib_path: ?[]const u8,
     rgba_out: []u8,
     w: u32,
     h: u32,
@@ -850,12 +801,27 @@ fn renderLive2dPortraitRgba(
     defer av.deinit();
     av.max_texture_dim = 512;
 
-    if (resolveBuiltinLive2dAsset(gpa, io, platformCubismLibName())) |lib_path| {
-        defer gpa.free(lib_path);
-        _ = av.tryLoadCubismCore(lib_path);
+    if (cubism_lib_path) |explicit| {
+        if (explicit.len > 0) {
+            _ = av.tryLoadCubismCoreOptions(.{
+                .explicit_path = explicit,
+                .gpa = gpa,
+                .io = io,
+            });
+        }
     }
     if (av.cubism_lib == null) {
-        _ = av.tryLoadCubismCore(null);
+        if (live2d.sdk_assets.resolveDefaultCubismLibPathAlloc(gpa, io, null)) |lib_path| {
+            defer gpa.free(lib_path);
+            _ = av.tryLoadCubismCoreOptions(.{
+                .explicit_path = lib_path,
+                .gpa = gpa,
+                .io = io,
+            });
+        }
+    }
+    if (av.cubism_lib == null) {
+        _ = av.tryLoadCubismCoreOptions(.{ .gpa = gpa, .io = io });
     }
     if (av.cubism_lib == null) return false;
 
@@ -1142,6 +1108,7 @@ fn renderVrmPortraitRgba(
     const wf: f32 = @floatFromInt(w);
     const hf: f32 = @floatFromInt(h);
     const tris = av.projectTriangles(wf, hf) catch return false;
+    if (tris.len == 0) return false;
 
     @memset(rgba_out, 0);
     for (tris) |tri| {
@@ -1177,38 +1144,23 @@ fn renderVrmPortraitRgba(
     return true;
 }
 
-fn fillMonochromeSilhouetteRgba(rgba_out: []u8, w: u32, h: u32) void {
-    @memset(rgba_out, 0);
-    const cx = @as(f32, @floatFromInt(w)) * 0.5;
-    const head_cy = @as(f32, @floatFromInt(h)) * 0.36;
-    const head_r = @as(f32, @floatFromInt(w)) * 0.19;
-    const body_cy = @as(f32, @floatFromInt(h)) * 0.88;
-    const body_rx = @as(f32, @floatFromInt(w)) * 0.34;
-    const body_ry = @as(f32, @floatFromInt(h)) * 0.36;
-
-    for (0..h) |y| {
-        for (0..w) |x| {
-            const fx = @as(f32, @floatFromInt(x)) + 0.5;
-            const fy = @as(f32, @floatFromInt(y)) + 0.5;
-            const dh = std.math.hypot(fx - cx, fy - head_cy);
-            const db = std.math.hypot((fx - cx) / body_rx, (fy - body_cy) / body_ry);
-            if (dh <= head_r or db <= 1.0) {
-                const off = (y * @as(usize, w) + x) * 4;
-                rgba_out[off + 0] = 132;
-                rgba_out[off + 1] = 132;
-                rgba_out[off + 2] = 138;
-                rgba_out[off + 3] = 210;
-            }
-        }
-    }
-}
-
 pub fn getOrRenderThumbnailAlloc(
     gpa: std.mem.Allocator,
     io: std.Io,
     config_dir: []const u8,
     entry: AvatarEntry,
 ) !ThumbnailPayload {
+    return getOrRenderThumbnailWithCubismAlloc(gpa, io, config_dir, entry, null);
+}
+
+pub fn getOrRenderThumbnailWithCubismAlloc(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    config_dir: []const u8,
+    entry: AvatarEntry,
+    cubism_lib_path: ?[]const u8,
+) !ThumbnailPayload {
+    if (entry.model_path.len == 0) return error.AvatarPreviewRenderFailed;
     const cwd = std.Io.Dir.cwd();
     const cache_dir = try std.fmt.allocPrint(gpa, "{s}/.cache/thumbs", .{config_dir});
     defer gpa.free(cache_dir);
@@ -1227,53 +1179,43 @@ pub fn getOrRenderThumbnailAlloc(
         return .{ .bytes = bytes, .mime = "image/jpeg" };
     } else |_| {}
 
-    if (entry.kind == .vrm and entry.model_path.len > 0) {
-        if (cwd.readFileAlloc(io, entry.model_path, gpa, .limited(128 * 1024 * 1024))) |glb_bytes| {
-            defer gpa.free(glb_bytes);
-            if (tryExtractEmbeddedVrmThumbAlloc(gpa, glb_bytes)) |embedded| {
-                const cache_target = if (std.mem.eql(u8, embedded.mime, "image/jpeg")) cached_jpg else cached_png;
-                cwd.writeFile(io, .{ .sub_path = cache_target, .data = embedded.bytes }) catch {};
-                return embedded;
-            }
-            const rgba = try gpa.alloc(u8, @as(usize, thumb_width) * @as(usize, thumb_height) * 4);
-            defer gpa.free(rgba);
-            if (!renderVrmPortraitRgba(gpa, glb_bytes, rgba, thumb_width, thumb_height)) {
-                fillMonochromeSilhouetteRgba(rgba, thumb_width, thumb_height);
-            }
-            const png_bytes = try live2d.png.encodeRgbaPngAlloc(gpa, thumb_width, thumb_height, rgba);
-            cwd.writeFile(io, .{ .sub_path = cached_png, .data = png_bytes }) catch {};
-            return .{ .bytes = png_bytes, .mime = "image/png" };
-        } else |_| {}
+    if (entry.kind == .vrm) {
+        const glb_bytes = try cwd.readFileAlloc(io, entry.model_path, gpa, .limited(128 * 1024 * 1024));
+        defer gpa.free(glb_bytes);
+        if (tryExtractEmbeddedVrmThumbAlloc(gpa, glb_bytes)) |embedded| {
+            const cache_target = if (std.mem.eql(u8, embedded.mime, "image/jpeg")) cached_jpg else cached_png;
+            cwd.writeFile(io, .{ .sub_path = cache_target, .data = embedded.bytes }) catch {};
+            return embedded;
+        }
+        const rgba = try gpa.alloc(u8, @as(usize, thumb_width) * @as(usize, thumb_height) * 4);
+        defer gpa.free(rgba);
+        if (!renderVrmPortraitRgba(gpa, glb_bytes, rgba, thumb_width, thumb_height)) {
+            return error.AvatarPreviewRenderFailed;
+        }
+        const png_bytes = try live2d.png.encodeRgbaPngAlloc(gpa, thumb_width, thumb_height, rgba);
+        cwd.writeFile(io, .{ .sub_path = cached_png, .data = png_bytes }) catch {};
+        return .{ .bytes = png_bytes, .mime = "image/png" };
     }
 
-    if (entry.kind == .live2d and entry.model_path.len > 0) {
-        if (std.fs.path.dirname(entry.model_path)) |dir_p| {
-            const custom_previews = [_][]const u8{ "preview.png", "thumb.png", "icon.png" };
-            for (custom_previews) |cand| {
-                const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_p, cand });
-                defer gpa.free(p);
-                if (cwd.readFileAlloc(io, p, gpa, .limited(8 * 1024 * 1024))) |bytes| {
-                    return .{ .bytes = bytes, .mime = "image/png" };
-                } else |_| {}
-            }
+    if (std.fs.path.dirname(entry.model_path)) |dir_p| {
+        const custom_previews = [_][]const u8{ "preview.png", "thumb.png", "icon.png" };
+        for (custom_previews) |cand| {
+            const p = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir_p, cand });
+            defer gpa.free(p);
+            if (cwd.readFileAlloc(io, p, gpa, .limited(8 * 1024 * 1024))) |bytes| {
+                return .{ .bytes = bytes, .mime = "image/png" };
+            } else |_| {}
         }
     }
 
     const rgba = try gpa.alloc(u8, @as(usize, thumb_width) * @as(usize, thumb_height) * 4);
     defer gpa.free(rgba);
-
-    const rendered = if (entry.kind == .live2d and entry.model_path.len > 0)
-        renderLive2dPortraitRgba(gpa, io, entry.model_path, rgba, thumb_width, thumb_height)
-    else
-        false;
-    if (!rendered) {
-        fillMonochromeSilhouetteRgba(rgba, thumb_width, thumb_height);
+    if (!renderLive2dPortraitRgba(gpa, io, entry.model_path, cubism_lib_path, rgba, thumb_width, thumb_height)) {
+        return error.AvatarPreviewRenderFailed;
     }
 
     const png_bytes = try live2d.png.encodeRgbaPngAlloc(gpa, thumb_width, thumb_height, rgba);
-    if (rendered) {
-        cwd.writeFile(io, .{ .sub_path = cached_png, .data = png_bytes }) catch {};
-    }
+    cwd.writeFile(io, .{ .sub_path = cached_png, .data = png_bytes }) catch {};
     return .{ .bytes = png_bytes, .mime = "image/png" };
 }
 
@@ -1292,24 +1234,22 @@ test "avatars library uploads VRM and Live2D folders into config_dir, lists acti
             const cfg_dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/puppet", .{tmp.sub_path});
             defer gpa.free(cfg_dir);
 
-            const json_chunk = "{\"asset\":{\"version\":\"2.0\"}} ";
-            var glb: std.ArrayList(u8) = .empty;
-            defer glb.deinit(gpa);
-            try glb.appendSlice(gpa, "glTF");
-            var hdr_nums: [4]u8 = undefined;
-            std.mem.writeInt(u32, &hdr_nums, 2, .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            const total_len: u32 = @intCast(12 + 8 + json_chunk.len);
-            std.mem.writeInt(u32, &hdr_nums, total_len, .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            std.mem.writeInt(u32, &hdr_nums, @intCast(json_chunk.len), .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            std.mem.writeInt(u32, &hdr_nums, 0x4E4F534A, .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            try glb.appendSlice(gpa, json_chunk);
+            var bin: [36]u8 = undefined;
+            const verts = [_]f32{ -0.2, 1.2, 0.0, 0.2, 1.2, 0.0, 0.0, 1.55, 0.0 };
+            for (verts, 0..) |f, i| {
+                std.mem.writeInt(u32, bin[i * 4 ..][0..4], @bitCast(f), .little);
+            }
+            const json_chunk =
+                "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," ++
+                "\"nodes\":[{\"name\":\"head\",\"mesh\":0}]," ++
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]," ++
+                "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}]," ++
+                "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}";
+            const glb = try vrm.gltf.buildSyntheticGlb(gpa, json_chunk, &bin);
+            defer gpa.free(glb);
 
             const pick_name = if (smith.value(bool)) "KirieAvatar.vrm" else "SampleRig.glb";
-            var uploaded_vrm = try uploadSingleOrZip(gpa, io, cfg_dir, pick_name, glb.items);
+            var uploaded_vrm = try uploadSingleOrZip(gpa, io, cfg_dir, pick_name, glb);
             defer uploaded_vrm.deinit(gpa);
             try std.testing.expectEqual(core.avatar.AvatarModelType.vrm, uploaded_vrm.kind);
 
@@ -1329,12 +1269,17 @@ test "avatars library uploads VRM and Live2D folders into config_dir, lists acti
             m_cfg.setModelPath(uploaded_vrm.model_path);
             const list = try listAvatarsAlloc(gpa, io, cfg_dir, m_cfg);
             defer freeAvatarList(gpa, list);
-            try std.testing.expect(list.len >= 3);
+            try std.testing.expect(list.len >= 2);
 
             var thumb = try getOrRenderThumbnailAlloc(gpa, io, cfg_dir, uploaded_vrm);
             defer thumb.deinit(gpa);
             try std.testing.expect(thumb.bytes.len > 32);
             try std.testing.expectEqualStrings("image/png", thumb.mime);
+
+            try std.testing.expectError(
+                error.AvatarPreviewRenderFailed,
+                getOrRenderThumbnailAlloc(gpa, io, cfg_dir, uploaded_l2d),
+            );
 
             try std.testing.expectError(
                 error.CannotDeleteBuiltinAvatar,

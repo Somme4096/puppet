@@ -46,37 +46,12 @@ pub const HitTestState = struct {
     click_through: bool = false,
     alpha_threshold: f32 = 0.15,
     bounds: frame_pacer.BoundingBox = .{},
-    head_cx: f32 = 180.0,
-    head_cy: f32 = 156.0,
-    head_r: f32 = 54.0,
-    body_cx: f32 = 180.0,
-    body_cy: f32 = 310.0,
-    body_rx: f32 = 66.0,
-    body_ry: f32 = 110.0,
-    custom_mesh_only: bool = false,
     borderless: bool = true,
     resize_border_px: f32 = 8.0,
 
     pub fn sampleAlpha(self: *const HitTestState, x: f32, y: f32) f32 {
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return 0.0;
-        if (self.custom_mesh_only) {
-            return if (self.bounds.contains(x, y)) 1.0 else 0.0;
-        }
-        const hr = @max(1.0, self.head_r);
-        const hdx = (x - self.head_cx) / hr;
-        const hdy = (y - self.head_cy) / hr;
-        const head_d2 = hdx * hdx + hdy * hdy;
-
-        const brx = @max(1.0, self.body_rx);
-        const bry = @max(1.0, self.body_ry);
-        const bdx = (x - self.body_cx) / brx;
-        const bdy = (y - self.body_cy) / bry;
-        const body_d2 = bdx * bdx + bdy * bdy;
-
-        const min_d2 = @min(head_d2, body_d2);
-        if (min_d2 <= 0.85) return 1.0;
-        if (min_d2 <= 1.05) return core.avatar.clamp01((1.05 - min_d2) / 0.20);
-        return 0.0;
+        return if (self.bounds.contains(x, y)) 1.0 else 0.0;
     }
 
     pub fn shouldPassThroughAt(self: *const HitTestState, x: i32, y: i32) bool {
@@ -93,46 +68,30 @@ pub const HitTestState = struct {
     }
 
     pub fn headBounds(self: *const HitTestState) frame_pacer.BoundingBox {
-        if (self.custom_mesh_only) {
-            if (!self.bounds.valid) return .{};
-            const bw = self.bounds.width();
-            const bh = self.bounds.height();
-            if (bw <= 0.0 or bh <= 0.0) return .{};
-            const inset_x = bw * 0.15;
-            return .{
-                .min_x = self.bounds.min_x + inset_x,
-                .min_y = self.bounds.min_y,
-                .max_x = self.bounds.max_x - inset_x,
-                .max_y = self.bounds.min_y + bh * 0.40,
-                .valid = true,
-            };
-        }
-        const hr = @max(1.0, self.head_r * 1.15);
+        if (!self.bounds.valid) return .{};
+        const bw = self.bounds.width();
+        const bh = self.bounds.height();
+        if (bw <= 0.0 or bh <= 0.0) return .{};
+        const inset_x = bw * 0.15;
         return .{
-            .min_x = @max(0.0, self.head_cx - hr),
-            .min_y = @max(0.0, self.head_cy - hr),
-            .max_x = @min(self.width, self.head_cx + hr),
-            .max_y = @min(self.height, self.head_cy + hr),
+            .min_x = self.bounds.min_x + inset_x,
+            .min_y = self.bounds.min_y,
+            .max_x = self.bounds.max_x - inset_x,
+            .max_y = self.bounds.min_y + bh * 0.40,
             .valid = true,
         };
     }
 
     pub fn isPointInHead(self: *const HitTestState, x: f32, y: f32) bool {
         if (!std.math.isFinite(x) or !std.math.isFinite(y)) return false;
-        if (self.custom_mesh_only) {
-            return self.headBounds().contains(x, y);
-        }
-        const hr = @max(1.0, self.head_r * 1.15);
-        const dx = (x - self.head_cx) / hr;
-        const dy = (y - self.head_cy) / hr;
-        return dx * dx + dy * dy <= 1.0;
+        return self.headBounds().contains(x, y);
     }
 
     pub fn classifyHitTest(self: *const HitTestState, x: i32, y: i32) abi.SDL_HitTestResult {
         const fx: f32 = @floatFromInt(x);
         const fy: f32 = @floatFromInt(y);
         if (!std.math.isFinite(fx) or !std.math.isFinite(fy)) return .normal;
-        if (self.borderless and !self.click_through and self.custom_mesh_only) {
+        if (self.borderless and !self.click_through) {
             const b = @max(@as(f32, 2.0), self.resize_border_px);
             const left = fx >= 0.0 and fx < b;
             const right = fx <= self.width and fx > self.width - b;
@@ -146,17 +105,6 @@ pub const HitTestState = struct {
             if (bottom) return .resize_bottom;
             if (left) return .resize_left;
             if (right) return .resize_right;
-        }
-        if (self.shouldPassThroughAt(x, y)) {
-            return .normal;
-        }
-        if (self.custom_mesh_only) {
-            return .normal;
-        }
-        if (fy <= self.head_cy + self.head_r * 0.45 or
-            (fx >= self.body_cx - self.body_rx * 0.65 and fx <= self.body_cx + self.body_rx * 0.65))
-        {
-            return .draggable;
         }
         return .normal;
     }
@@ -214,190 +162,6 @@ pub fn buildAvatarWindowFlagsForDriver(win_cfg: core.settings.WindowSettings, is
     if (win_cfg.always_on_top) flags |= abi.SDL_WINDOW_ALWAYS_ON_TOP;
     if (win_cfg.click_through and !is_wayland) flags |= abi.SDL_WINDOW_NOT_FOCUSABLE;
     return flags;
-}
-
-const EmotionPalette = struct {
-    body: abi.SDL_FColor,
-    accent: abi.SDL_FColor,
-    skin: abi.SDL_FColor,
-    eye: abi.SDL_FColor,
-    mouth: abi.SDL_FColor,
-};
-
-fn paletteForEmotion(emotion: core.avatar.Emotion, opacity: f32) EmotionPalette {
-    const a = core.avatar.clampRange(opacity, 0.1, 1.0);
-    const accent: abi.SDL_FColor = switch (emotion) {
-        .neutral => .{ .r = 0.38, .g = 0.62, .b = 0.88, .a = a },
-        .happy => .{ .r = 0.96, .g = 0.74, .b = 0.28, .a = a },
-        .sad => .{ .r = 0.34, .g = 0.50, .b = 0.80, .a = a },
-        .angry => .{ .r = 0.88, .g = 0.32, .b = 0.34, .a = a },
-        .surprised => .{ .r = 0.42, .g = 0.86, .b = 0.84, .a = a },
-        .think => .{ .r = 0.64, .g = 0.52, .b = 0.88, .a = a },
-        .awkward => .{ .r = 0.82, .g = 0.60, .b = 0.48, .a = a },
-        .question => .{ .r = 0.52, .g = 0.78, .b = 0.94, .a = a },
-        .curious => .{ .r = 0.50, .g = 0.84, .b = 0.58, .a = a },
-    };
-    return .{
-        .body = .{ .r = 0.18, .g = 0.22, .b = 0.30, .a = a },
-        .accent = accent,
-        .skin = .{ .r = 0.96, .g = 0.86, .b = 0.80, .a = a },
-        .eye = .{ .r = 0.14, .g = 0.16, .b = 0.24, .a = a },
-        .mouth = .{ .r = 0.82, .g = 0.38, .b = 0.42, .a = a },
-    };
-}
-
-pub fn buildFallbackPuppetGeometry(
-    gpa: std.mem.Allocator,
-    pose: core.avatar.AvatarPoseOutput,
-    emotion: core.avatar.Emotion,
-    win_cfg: core.settings.WindowSettings,
-    model_cfg: core.settings.ModelSettings,
-    verts: *std.ArrayList(abi.SDL_Vertex),
-    indices: *std.ArrayList(c_int),
-    bounds_pts: *std.ArrayList([2]f32),
-) !HitTestState {
-    verts.clearRetainingCapacity();
-    indices.clearRetainingCapacity();
-    bounds_pts.clearRetainingCapacity();
-
-    const w: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.width));
-    const h: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.height));
-    const scale = core.avatar.clampRange(model_cfg.scale, 0.25, 4.0);
-    const base = @min(w, h) * 0.42 * scale;
-    const cx = w * 0.5 + core.avatar.clampRange(model_cfg.offset_x, -2.0, 2.0) * w * 0.25;
-    const cy = h * 0.54 + core.avatar.clampRange(model_cfg.offset_y, -2.0, 2.0) * h * 0.25;
-
-    const head_dx = core.avatar.clampRange(pose.head_x, -30.0, 30.0) * 0.6;
-    const head_dy = core.avatar.clampRange(pose.head_y, -30.0, 30.0) * 0.4;
-    const body_dx = core.avatar.clampRange(pose.body_x, -30.0, 30.0) * 0.5;
-    const breath_lift = core.avatar.clampRange(pose.breath, -1.0, 1.0) * base * 0.03;
-
-    const pal = paletteForEmotion(emotion, win_cfg.opacity);
-
-    const body_cx = cx + body_dx;
-    const body_cy = cy + base * 0.52 - breath_lift;
-    const body_rx = base * 0.44;
-    const body_ry = base * 0.68;
-
-    try appendOval(gpa, verts, indices, bounds_pts, body_cx, body_cy, body_rx, body_ry, 18, pal.body);
-    try appendOval(gpa, verts, indices, bounds_pts, body_cx, body_cy - body_ry * 0.35, body_rx * 0.65, body_ry * 0.22, 12, pal.accent);
-
-    const head_cx = cx + head_dx;
-    const head_cy = cy - base * 0.42 + head_dy - breath_lift * 0.6;
-    const head_r = base * 0.42;
-
-    try appendOval(gpa, verts, indices, bounds_pts, head_cx, head_cy - head_r * 0.08, head_r * 1.12, head_r * 1.08, 22, pal.accent);
-    try appendOval(gpa, verts, indices, bounds_pts, head_cx, head_cy, head_r, head_r * 0.96, 22, pal.skin);
-
-    const eye_off_x = head_r * 0.38;
-    const eye_off_y = -head_r * 0.05;
-    const gaze_x = core.avatar.clampRange(pose.eye_x, -1.0, 1.0) * head_r * 0.12;
-    const gaze_y = core.avatar.clampRange(pose.eye_y, -1.0, 1.0) * head_r * 0.09;
-    const blink_l = @max(0.12, core.avatar.clamp01(pose.eye_blink_l));
-    const blink_r = @max(0.12, core.avatar.clamp01(pose.eye_blink_r));
-
-    const eye_rx = head_r * 0.16;
-    const eye_ry_base = head_r * 0.18;
-    try appendOval(
-        gpa,
-        verts,
-        indices,
-        bounds_pts,
-        head_cx - eye_off_x + gaze_x,
-        head_cy + eye_off_y + gaze_y,
-        eye_rx,
-        eye_ry_base * blink_l,
-        12,
-        pal.eye,
-    );
-    try appendOval(
-        gpa,
-        verts,
-        indices,
-        bounds_pts,
-        head_cx + eye_off_x + gaze_x,
-        head_cy + eye_off_y + gaze_y,
-        eye_rx,
-        eye_ry_base * blink_r,
-        12,
-        pal.eye,
-    );
-
-    const vowels = pose.vowels.clamped();
-    const mouth_open = @max(core.avatar.clamp01(pose.mouth_open), vowels.maxWeight());
-    const mouth_rx = head_r * (0.14 + 0.14 * @max(vowels.e, vowels.i) - 0.05 * vowels.u);
-    const mouth_ry = head_r * (0.04 + 0.18 * mouth_open + 0.06 * vowels.o);
-    try appendOval(
-        gpa,
-        verts,
-        indices,
-        bounds_pts,
-        head_cx,
-        head_cy + head_r * 0.42,
-        @max(2.0, mouth_rx),
-        @max(1.5, mouth_ry),
-        12,
-        pal.mouth,
-    );
-
-    const tight = frame_pacer.computeTightBounds(bounds_pts.items, 6.0, w, h);
-    return .{
-        .width = w,
-        .height = h,
-        .click_through = win_cfg.click_through,
-        .alpha_threshold = win_cfg.alpha_threshold,
-        .bounds = tight,
-        .head_cx = head_cx,
-        .head_cy = head_cy,
-        .head_r = head_r * 1.12,
-        .body_cx = body_cx,
-        .body_cy = body_cy,
-        .body_rx = body_rx,
-        .body_ry = body_ry,
-        .custom_mesh_only = false,
-    };
-}
-
-fn appendOval(
-    gpa: std.mem.Allocator,
-    verts: *std.ArrayList(abi.SDL_Vertex),
-    indices: *std.ArrayList(c_int),
-    bounds_pts: *std.ArrayList([2]f32),
-    cx: f32,
-    cy: f32,
-    rx: f32,
-    ry: f32,
-    segments: usize,
-    color: abi.SDL_FColor,
-) !void {
-    const segs = @max(@as(usize, 6), segments);
-    const center_idx: c_int = @intCast(verts.items.len);
-    try verts.append(gpa, .{
-        .position = .{ .x = cx, .y = cy },
-        .color = color,
-        .tex_coord = .{ .x = 0.5, .y = 0.5 },
-    });
-    try bounds_pts.append(gpa, .{ cx, cy });
-
-    const two_pi: f32 = std.math.pi * 2.0;
-    for (0..segs) |i| {
-        const angle = (@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(segs))) * two_pi;
-        const px = cx + @cos(angle) * rx;
-        const py = cy + @sin(angle) * ry;
-        try verts.append(gpa, .{
-            .position = .{ .x = px, .y = py },
-            .color = color,
-            .tex_coord = .{ .x = 0.5, .y = 0.5 },
-        });
-        try bounds_pts.append(gpa, .{ px, py });
-    }
-
-    for (0..segs) |i| {
-        const next_i = (i + 1) % segs;
-        try indices.append(gpa, center_idx);
-        try indices.append(gpa, center_idx + 1 + @as(c_int, @intCast(i)));
-        try indices.append(gpa, center_idx + 1 + @as(c_int, @intCast(next_i)));
-    }
 }
 
 pub const Live2dStageTransform = struct {
@@ -915,7 +679,6 @@ pub const DesktopApp = struct {
     avatar_renderer: *abi.SDL_Renderer,
     avatar_window_id: abi.SDL_WindowID,
     running: bool = true,
-    preview_emotion: ?core.avatar.Emotion = null,
     verts: std.ArrayList(abi.SDL_Vertex) = .empty,
     indices: std.ArrayList(c_int) = .empty,
     bounds_pts: std.ArrayList([2]f32) = .empty,
@@ -928,6 +691,8 @@ pub const DesktopApp = struct {
     blend_mask_normal: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
     blend_mask_inverted: abi.SDL_BlendMode = abi.SDL_BLENDMODE_NONE,
     blend_mul_premultiplied: abi.SDL_BlendMode = abi.SDL_BLENDMODE_MUL,
+    video_driver_buf: [64]u8 = @splat(0),
+    video_driver_len: usize = 0,
     is_wayland: bool = false,
     cursor_tracker: CursorTracker = .{},
     last_stage_transform: ?Live2dStageTransform = null,
@@ -1044,6 +809,11 @@ pub const DesktopApp = struct {
         errdefer gpa.destroy(app);
 
         const now_ms = lib.syms.SDL_GetTicks();
+        var drv_buf: [64]u8 = @splat(0);
+        const drv_len = @min(driver_name.len, drv_buf.len);
+        if (drv_len > 0) {
+            @memcpy(drv_buf[0..drv_len], driver_name[0..drv_len]);
+        }
         app.* = .{
             .gpa = gpa,
             .lib = lib,
@@ -1058,6 +828,8 @@ pub const DesktopApp = struct {
             .blend_mask_normal = if (mask_normal != abi.SDL_BLENDMODE_INVALID) mask_normal else abi.SDL_BLENDMODE_NONE,
             .blend_mask_inverted = if (mask_inverted != abi.SDL_BLENDMODE_INVALID) mask_inverted else abi.SDL_BLENDMODE_NONE,
             .blend_mul_premultiplied = if (mul_premul != abi.SDL_BLENDMODE_INVALID) mul_premul else abi.SDL_BLENDMODE_MUL,
+            .video_driver_buf = drv_buf,
+            .video_driver_len = drv_len,
             .is_wayland = is_wayland,
             .cursor_tracker = .{ .is_wayland = is_wayland },
             .last_applied_win_w = settings.window.width,
@@ -1097,6 +869,11 @@ pub const DesktopApp = struct {
         self.last_applied_click_through = click_through;
     }
 
+    pub fn videoDriverName(self: *const DesktopApp) []const u8 {
+        const len = @min(self.video_driver_len, self.video_driver_buf.len);
+        return if (len > 0) self.video_driver_buf[0..len] else "unknown";
+    }
+
     pub fn deinit(self: *DesktopApp) void {
         self.destroyOffscreenTargets();
         self.clearLive2dTextures();
@@ -1112,7 +889,7 @@ pub const DesktopApp = struct {
         self.gpa.destroy(self);
     }
 
-    fn clearLive2dTextures(self: *DesktopApp) void {
+    pub fn clearLive2dTextures(self: *DesktopApp) void {
         for (self.live2d_textures.items) |tex_opt| {
             if (tex_opt) |tex| {
                 self.lib.syms.SDL_DestroyTexture(tex);
@@ -1258,8 +1035,6 @@ pub const DesktopApp = struct {
 
     pub fn step(
         self: *DesktopApp,
-        pose: core.avatar.AvatarPoseOutput,
-        emotion: core.avatar.Emotion,
         live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
     ) !bool {
@@ -1292,8 +1067,7 @@ pub const DesktopApp = struct {
 
         if (self.force_render or self.pacer.shouldRender(now_ms)) {
             self.force_render = false;
-            const active_emotion = self.preview_emotion orelse emotion;
-            try self.renderAvatarFrame(pose, active_emotion, live2d_scene, mesh);
+            try self.renderAvatarFrame(live2d_scene, mesh);
             self.pacer.recordFrame(now_ms);
         }
         return self.running;
@@ -1482,23 +1256,21 @@ pub const DesktopApp = struct {
 
     fn renderAvatarFrame(
         self: *DesktopApp,
-        pose: core.avatar.AvatarPoseOutput,
-        emotion: core.avatar.Emotion,
         live2d_scene: ?live2d.RenderScene,
         mesh: ?MeshSlice,
     ) !void {
         _ = self.lib.syms.SDL_SetRenderDrawColor(self.avatar_renderer, 0, 0, 0, 0);
         _ = self.lib.syms.SDL_RenderClear(self.avatar_renderer);
 
-        var rendered_live2d = false;
+        var rendered = false;
         if (live2d_scene) |scene| {
             if (scene.using_cubism_core and scene.drawables.len > 0 and scene.textures.len > 0) {
                 try self.renderLive2dScene(scene);
-                rendered_live2d = true;
+                rendered = true;
             }
         }
 
-        if (!rendered_live2d) {
+        if (!rendered) {
             if (mesh) |m| {
                 if (m.vertices.len > 0) {
                     self.bounds_pts.clearRetainingCapacity();
@@ -1513,7 +1285,6 @@ pub const DesktopApp = struct {
                         .click_through = self.settings.window.click_through,
                         .alpha_threshold = self.settings.window.alpha_threshold,
                         .bounds = frame_pacer.computeTightBounds(self.bounds_pts.items, 4.0, w, h),
-                        .custom_mesh_only = true,
                         .borderless = self.settings.window.borderless,
                     };
                     const idx_ptr: ?[*]const c_int = if (m.indices.len > 0) m.indices.ptr else null;
@@ -1525,30 +1296,13 @@ pub const DesktopApp = struct {
                         idx_ptr,
                         @intCast(m.indices.len),
                     );
-                }
-            } else {
-                self.hit_state = try buildFallbackPuppetGeometry(
-                    self.gpa,
-                    pose,
-                    emotion,
-                    self.settings.window,
-                    self.settings.model,
-                    &self.verts,
-                    &self.indices,
-                    &self.bounds_pts,
-                );
-                self.hit_state.borderless = self.settings.window.borderless;
-                if (self.verts.items.len > 0) {
-                    _ = self.lib.syms.SDL_RenderGeometry(
-                        self.avatar_renderer,
-                        null,
-                        self.verts.items.ptr,
-                        @intCast(self.verts.items.len),
-                        self.indices.items.ptr,
-                        @intCast(self.indices.items.len),
-                    );
+                    rendered = true;
                 }
             }
+        }
+
+        if (!rendered) {
+            return error.NoRenderableAvatarScene;
         }
 
         _ = self.lib.syms.SDL_RenderPresent(self.avatar_renderer);
@@ -1736,7 +1490,6 @@ pub const DesktopApp = struct {
             .click_through = self.settings.window.click_through,
             .alpha_threshold = self.settings.window.alpha_threshold,
             .bounds = model_bounds.toBoundingBox(scale_to_win_x, scale_to_win_y, 4.0, win_w, win_h),
-            .custom_mesh_only = true,
             .borderless = self.settings.window.borderless,
         };
     }
@@ -1775,40 +1528,6 @@ pub const DesktopApp = struct {
         self.force_render = true;
     }
 };
-
-test "fallback puppet geometry and hit test produce finite bounds and valid triangles" {
-    try prop.check({}, struct {
-        fn property(_: void, smith: *std.testing.Smith) !void {
-            const gpa = std.testing.allocator;
-            var verts: std.ArrayList(abi.SDL_Vertex) = .empty;
-            defer verts.deinit(gpa);
-            var indices: std.ArrayList(c_int) = .empty;
-            defer indices.deinit(gpa);
-            var pts: std.ArrayList([2]f32) = .empty;
-            defer pts.deinit(gpa);
-
-            const pose: core.avatar.AvatarPoseOutput = .{
-                .head_x = @floatFromInt(smith.valueRangeAtMost(i16, -30, 30)),
-                .head_y = @floatFromInt(smith.valueRangeAtMost(i16, -30, 30)),
-                .body_x = @floatFromInt(smith.valueRangeAtMost(i16, -20, 20)),
-                .eye_blink_l = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 100))) / 100.0,
-                .eye_blink_r = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 100))) / 100.0,
-                .mouth_open = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 100))) / 100.0,
-            };
-            var win_cfg: core.settings.WindowSettings = .{};
-            win_cfg.click_through = smith.value(bool);
-            const emo = smith.value(core.avatar.Emotion);
-            const hit = try buildFallbackPuppetGeometry(gpa, pose, emo, win_cfg, .{}, &verts, &indices, &pts);
-
-            try std.testing.expect(verts.items.len > 0);
-            try std.testing.expect(indices.items.len % 3 == 0);
-            try std.testing.expect(hit.bounds.valid);
-            if (win_cfg.click_through) {
-                try std.testing.expectEqual(abi.SDL_HitTestResult.normal, hit.classifyHitTest(180, 156));
-            }
-        }
-    }.property, .{});
-}
 
 test "projectLive2dDrawable flips Y and UVs and produces premultiplied finite vertex data" {
     try prop.check({}, struct {
@@ -1958,7 +1677,6 @@ test "HitTestState classifies frameless resize edges and interior normal regions
                 .click_through = false,
                 .borderless = true,
                 .bounds = .{ .min_x = 60.0, .min_y = 60.0, .max_x = ww - 60.0, .max_y = wh - 60.0, .valid = true },
-                .custom_mesh_only = true,
             };
 
             try std.testing.expectEqual(abi.SDL_HitTestResult.resize_topleft, hit.classifyHitTest(2, 2));
@@ -2123,7 +1841,15 @@ test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and s
                 app.applySettingsSync();
                 try std.testing.expect(!app.last_applied_click_through);
 
-                _ = try app.step(.{}, .neutral, null, null);
+                try std.testing.expectError(error.NoRenderableAvatarScene, app.step(null, null));
+                app.requestImmediateRender();
+                const tri_verts = [_]abi.SDL_Vertex{
+                    .{ .position = .{ .x = 120.0, .y = 120.0 }, .color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 }, .tex_coord = .{ .x = 0.0, .y = 0.0 } },
+                    .{ .position = .{ .x = 240.0, .y = 120.0 }, .color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 }, .tex_coord = .{ .x = 1.0, .y = 0.0 } },
+                    .{ .position = .{ .x = 180.0, .y = 320.0 }, .color = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 }, .tex_coord = .{ .x = 0.5, .y = 1.0 } },
+                };
+                const tri_idx = [_]c_int{ 0, 1, 2 };
+                _ = try app.step(null, .{ .vertices = &tri_verts, .indices = &tri_idx });
             } else |err| switch (err) {
                 error.MissingSymbol => return err,
                 error.LibraryNotFound => {},
@@ -2202,7 +1928,6 @@ test "HitTestState head region and CursorTracker resolveHoverPoint detect statio
                 .width = win_w,
                 .height = win_h,
                 .bounds = .{ .min_x = bx0, .min_y = by0, .max_x = bx1, .max_y = by1, .valid = true },
-                .custom_mesh_only = true,
             };
             const head = hit.headBounds();
             try std.testing.expect(head.valid);

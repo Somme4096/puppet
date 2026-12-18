@@ -260,10 +260,44 @@ pub const Live2dAvatar = struct {
         self.viewport_height = @floatFromInt(settings.window.height);
     }
 
+    pub fn unloadModel(self: *Live2dAvatar) void {
+        self.drawables.clearRetainingCapacity();
+        self.all_drawables.clearRetainingCapacity();
+        self.clearTextures();
+        self.expressions.clear(self.gpa);
+        self.clearLoadedMotions();
+        if (self.physics_rig) |*pr| {
+            pr.deinit(self.gpa);
+            self.physics_rig = null;
+        }
+        if (self.pose_doc) |*p| {
+            p.deinit(self.gpa);
+            self.pose_doc = null;
+        }
+        if (self.model_doc) |*d| {
+            d.deinit(self.gpa);
+            self.model_doc = null;
+        }
+        if (self.cubism_model) |*cm| {
+            cm.deinit(self.gpa);
+            self.cubism_model = null;
+        }
+        self.texture_generation +%= 1;
+    }
+
     pub fn tryLoadCubismCore(self: *Live2dAvatar, explicit_path: ?[]const u8) bool {
+        return self.tryLoadCubismCoreOptions(.{
+            .explicit_path = explicit_path,
+            .gpa = self.gpa,
+        });
+    }
+
+    pub fn tryLoadCubismCoreOptions(self: *Live2dAvatar, options: cubism_dyn.OpenOptions) bool {
         if (self.cubism_lib != null) return true;
         var diag: cubism_dyn.LoadDiagnostics = .{};
-        if (cubism_dyn.Library.open(explicit_path, &diag)) |lib| {
+        var opts = options;
+        if (opts.gpa == null) opts.gpa = self.gpa;
+        if (cubism_dyn.Library.openOptions(opts, &diag)) |lib| {
             self.cubism_lib = lib;
             self.cubism_diagnostics = diag;
             self.last_cubism_error = null;
@@ -352,7 +386,7 @@ pub const Live2dAvatar = struct {
         self.clearLoadedMotions();
         self.expressions.clear(self.gpa);
 
-        _ = self.tryLoadCubismCore(null);
+        _ = self.tryLoadCubismCoreOptions(.{ .gpa = self.gpa, .io = io });
         const doc = &(self.model_doc orelse return error.MissingModelDocument);
 
         if (doc.moc) |moc_ref| {
@@ -361,6 +395,11 @@ pub const Live2dAvatar = struct {
             const moc_bytes = try cwd.readFileAlloc(io, moc_path, self.gpa, .limited(64 * 1024 * 1024));
             defer self.gpa.free(moc_bytes);
             try self.loadMocBytes(moc_bytes);
+            if (self.cubism_model) |*cm| {
+                if (cm.drawableCount() == 0) return error.EmptyLive2dDrawables;
+            } else {
+                return error.MissingCubismModel;
+            }
         } else {
             return error.MissingMocReference;
         }
@@ -429,6 +468,10 @@ pub const Live2dAvatar = struct {
                     }
                 } else |_| {}
             } else |_| {}
+        }
+
+        if (doc.textures.items.len == 0) {
+            return error.MissingLive2dTextures;
         }
 
         var next_textures = try loadTexturesParallel(

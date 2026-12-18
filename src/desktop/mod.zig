@@ -60,34 +60,28 @@ test "desktop sdl3 window flags and hit test callback handle transparent borderl
             try std.testing.expectEqual(win_cfg.borderless, (flags & sdl3_abi.SDL_WINDOW_BORDERLESS) != 0);
             try std.testing.expectEqual(win_cfg.always_on_top, (flags & sdl3_abi.SDL_WINDOW_ALWAYS_ON_TOP) != 0);
 
-            const gpa = std.testing.allocator;
-            var verts: std.ArrayList(sdl3_abi.SDL_Vertex) = .empty;
-            defer verts.deinit(gpa);
-            var indices: std.ArrayList(c_int) = .empty;
-            defer indices.deinit(gpa);
-            var pts: std.ArrayList([2]f32) = .empty;
-            defer pts.deinit(gpa);
-
-            const hit_state = try sdl3_app.buildFallbackPuppetGeometry(
-                gpa,
-                .{},
-                smith.value(core.avatar.Emotion),
-                win_cfg,
-                .{},
-                &verts,
-                &indices,
-                &pts,
-            );
-            const pt: sdl3_abi.SDL_Point = .{
-                .x = @intFromFloat(@round(hit_state.head_cx)),
-                .y = @intFromFloat(@round(hit_state.head_cy)),
+            const hit_state: sdl3_app.HitTestState = .{
+                .width = 450.0,
+                .height = 600.0,
+                .click_through = win_cfg.click_through,
+                .borderless = win_cfg.borderless,
+                .bounds = .{ .min_x = 60.0, .min_y = 60.0, .max_x = 390.0, .max_y = 540.0, .valid = true },
             };
-            const res = sdl3_app.hitTestCallback(null, &pt, @ptrCast(@constCast(&hit_state)));
-            if (win_cfg.click_through) {
-                try std.testing.expectEqual(sdl3_abi.SDL_HitTestResult.normal, res);
+            const edge_pt: sdl3_abi.SDL_Point = .{ .x = 2, .y = 2 };
+            const edge_res = sdl3_app.hitTestCallback(null, &edge_pt, @ptrCast(@constCast(&hit_state)));
+            if (win_cfg.borderless and !win_cfg.click_through) {
+                try std.testing.expectEqual(sdl3_abi.SDL_HitTestResult.resize_topleft, edge_res);
             } else {
-                try std.testing.expectEqual(sdl3_abi.SDL_HitTestResult.draggable, res);
+                try std.testing.expectEqual(sdl3_abi.SDL_HitTestResult.normal, edge_res);
             }
+
+            const center_pt: sdl3_abi.SDL_Point = .{ .x = 225, .y = 300 };
+            try std.testing.expectEqual(
+                sdl3_abi.SDL_HitTestResult.normal,
+                sdl3_app.hitTestCallback(null, &center_pt, @ptrCast(@constCast(&hit_state))),
+            );
+            try std.testing.expectEqual(win_cfg.click_through, hit_state.shouldPassThroughAt(225, 300));
+            try std.testing.expect(hit_state.shouldPassThroughAt(-100, -100));
 
             const far_pt: sdl3_abi.SDL_Point = .{ .x = -100, .y = -100 };
             try std.testing.expectEqual(

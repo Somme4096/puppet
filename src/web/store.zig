@@ -20,7 +20,11 @@ pub const RuntimeStatus = struct {
     activity: []const u8 = "idle",
     model_kind: []const u8 = "live2d",
     model_path: []const u8 = "",
-    load_outcome: []const u8 = "fallback_procedural",
+    requested_model_path: []const u8 = "",
+    load_outcome: []const u8 = "unloaded",
+    last_load_error: []const u8 = "",
+    cubism_loaded: bool = false,
+    cubism_lib_path: []const u8 = "",
     window_width: u32 = 450,
     window_height: u32 = 600,
     acp_running: bool = false,
@@ -36,7 +40,11 @@ pub const StatusSnapshot = struct {
     activity: core.avatar.ActivityState,
     model_kind: core.avatar.AvatarModelType,
     model_path: []const u8,
+    requested_model_path: []const u8 = "",
     load_outcome: []const u8,
+    last_load_error: []const u8 = "",
+    cubism_loaded: bool = false,
+    cubism_lib_path: []const u8 = "",
     window_width: u32 = 450,
     window_height: u32 = 600,
     acp_running: bool = false,
@@ -47,6 +55,7 @@ pub const StatusSnapshot = struct {
 pub const PendingActions = struct {
     settings: ?core.settings.AppSettings = null,
     preview_emotion: ?core.avatar.Emotion = null,
+    reload_model: bool = false,
     reset_view: bool = false,
     reset_acp: bool = false,
     shutdown: bool = false,
@@ -69,6 +78,7 @@ pub const ConfigStore = struct {
     revision: u64 = 1,
     acp_inbox: ?*acp.AcpInbox = null,
     pending_settings_sync: bool = false,
+    pending_reload_model: bool = false,
     pending_emotion: ?core.avatar.Emotion = null,
     pending_reset_view: bool = false,
     pending_reset_acp: bool = false,
@@ -81,7 +91,13 @@ pub const ConfigStore = struct {
     model_kind: core.avatar.AvatarModelType = .live2d,
     model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
     model_path_len: usize = 0,
-    load_outcome: []const u8 = "fallback_procedural",
+    requested_model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
+    requested_model_path_len: usize = 0,
+    load_outcome: []const u8 = "unloaded",
+    last_load_error: []const u8 = "",
+    cubism_loaded: bool = false,
+    cubism_lib_path_buf: [core.settings.path_capacity]u8 = @splat(0),
+    cubism_lib_path_len: usize = 0,
     window_width: u32 = 450,
     window_height: u32 = 600,
     acp_running: bool = false,
@@ -120,6 +136,7 @@ pub const ConfigStore = struct {
             .window_height = loaded.settings.window.height,
         };
         copyFixedPath(&store.model_path_buf, &store.model_path_len, loaded.settings.model.modelPath());
+        copyFixedPath(&store.requested_model_path_buf, &store.requested_model_path_len, loaded.settings.model.modelPath());
         store.refreshFingerprintUnlocked(io);
         return store;
     }
@@ -175,10 +192,24 @@ pub const ConfigStore = struct {
         return self.loaded.settings;
     }
 
-    fn statusUnlocked(self: *const ConfigStore, mod_buf: *[core.settings.path_capacity]u8) RuntimeStatus {
-        const mod_len = @min(self.model_path_len, mod_buf.len);
+    const StatusScratchBuffers = struct {
+        model_path: [core.settings.path_capacity]u8 = undefined,
+        requested_path: [core.settings.path_capacity]u8 = undefined,
+        cubism_path: [core.settings.path_capacity]u8 = undefined,
+    };
+
+    fn statusUnlocked(self: *const ConfigStore, scratch: *StatusScratchBuffers) RuntimeStatus {
+        const mod_len = @min(self.model_path_len, scratch.model_path.len);
         if (mod_len > 0) {
-            @memcpy(mod_buf[0..mod_len], self.model_path_buf[0..mod_len]);
+            @memcpy(scratch.model_path[0..mod_len], self.model_path_buf[0..mod_len]);
+        }
+        const req_len = @min(self.requested_model_path_len, scratch.requested_path.len);
+        if (req_len > 0) {
+            @memcpy(scratch.requested_path[0..req_len], self.requested_model_path_buf[0..req_len]);
+        }
+        const cub_len = @min(self.cubism_lib_path_len, scratch.cubism_path.len);
+        if (cub_len > 0) {
+            @memcpy(scratch.cubism_path[0..cub_len], self.cubism_lib_path_buf[0..cub_len]);
         }
         return .{
             .fps = self.fps,
@@ -187,8 +218,12 @@ pub const ConfigStore = struct {
             .emotion = self.emotion.toName(),
             .activity = @tagName(self.activity),
             .model_kind = @tagName(self.model_kind),
-            .model_path = mod_buf[0..mod_len],
+            .model_path = scratch.model_path[0..mod_len],
+            .requested_model_path = scratch.requested_path[0..req_len],
             .load_outcome = self.load_outcome,
+            .last_load_error = self.last_load_error,
+            .cubism_loaded = self.cubism_loaded,
+            .cubism_lib_path = scratch.cubism_path[0..cub_len],
             .window_width = self.window_width,
             .window_height = self.window_height,
             .acp_running = self.acp_running,
@@ -198,11 +233,11 @@ pub const ConfigStore = struct {
     }
 
     pub fn getStatusJsonAlloc(self: *ConfigStore, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
-        var mod_buf: [core.settings.path_capacity]u8 = undefined;
+        var scratch: StatusScratchBuffers = .{};
         const st = blk: {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            break :blk self.statusUnlocked(&mod_buf);
+            break :blk self.statusUnlocked(&scratch);
         };
         return std.json.Stringify.valueAlloc(gpa, st, .{});
     }
@@ -214,8 +249,8 @@ pub const ConfigStore = struct {
         const settings_json = try self.loaded.settings.toJsonAlloc(gpa);
         defer gpa.free(settings_json);
 
-        var mod_buf: [core.settings.path_capacity]u8 = undefined;
-        const status = self.statusUnlocked(&mod_buf);
+        var scratch: StatusScratchBuffers = .{};
+        const status = self.statusUnlocked(&scratch);
 
         var out: std.Io.Writer.Allocating = .init(gpa);
         errdefer out.deinit();
@@ -319,6 +354,7 @@ pub const ConfigStore = struct {
         self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
+        self.pending_reload_model = true;
     }
 
     pub fn deleteFile(
@@ -342,6 +378,7 @@ pub const ConfigStore = struct {
         self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
+        self.pending_reload_model = true;
     }
 
     pub fn reloadFromDisk(
@@ -364,6 +401,7 @@ pub const ConfigStore = struct {
         self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
+        self.pending_reload_model = true;
     }
 
     pub fn applyStructuredJson(
@@ -432,6 +470,7 @@ pub const ConfigStore = struct {
         self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
+        self.pending_reload_model = true;
     }
 
     pub fn syncWindowFromRuntime(
@@ -535,6 +574,7 @@ pub const ConfigStore = struct {
 
         var out: PendingActions = .{
             .preview_emotion = self.pending_emotion,
+            .reload_model = self.pending_reload_model,
             .reset_view = self.pending_reset_view,
             .reset_acp = self.pending_reset_acp,
             .shutdown = self.pending_shutdown,
@@ -543,6 +583,7 @@ pub const ConfigStore = struct {
             out.settings = self.loaded.settings;
         }
         self.pending_settings_sync = false;
+        self.pending_reload_model = false;
         self.pending_emotion = null;
         self.pending_reset_view = false;
         self.pending_reset_acp = false;
@@ -560,7 +601,11 @@ pub const ConfigStore = struct {
         self.activity = st.activity;
         self.model_kind = st.model_kind;
         copyFixedPath(&self.model_path_buf, &self.model_path_len, st.model_path);
+        copyFixedPath(&self.requested_model_path_buf, &self.requested_model_path_len, st.requested_model_path);
         self.load_outcome = st.load_outcome;
+        self.last_load_error = st.last_load_error;
+        self.cubism_loaded = st.cubism_loaded;
+        copyFixedPath(&self.cubism_lib_path_buf, &self.cubism_lib_path_len, st.cubism_lib_path);
         self.window_width = st.window_width;
         self.window_height = st.window_height;
         self.acp_running = st.acp_running;
@@ -592,6 +637,7 @@ pub const ConfigStore = struct {
         self.refreshFingerprintUnlocked(io);
         self.revision += 1;
         self.pending_settings_sync = true;
+        self.pending_reload_model = true;
     }
 
     pub fn listAvatarsJsonAlloc(self: *ConfigStore, gpa: std.mem.Allocator, io: std.Io) ![]u8 {
@@ -642,9 +688,12 @@ pub const ConfigStore = struct {
         io: std.Io,
         avatar_id: []const u8,
     ) !avatars.ThumbnailPayload {
+        var cubism_buf: [core.settings.path_capacity]u8 = undefined;
+        var cubism_len: usize = 0;
         var entry = blk: {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
+            copyFixedPath(&cubism_buf, &cubism_len, self.loaded.settings.model.cubismLibPath());
             break :blk try avatars.findAvatarByIdAlloc(
                 gpa,
                 io,
@@ -654,7 +703,8 @@ pub const ConfigStore = struct {
             );
         };
         defer entry.deinit(gpa);
-        return avatars.getOrRenderThumbnailAlloc(gpa, io, self.config_dir, entry);
+        const explicit_cubism: ?[]const u8 = if (cubism_len > 0) cubism_buf[0..cubism_len] else null;
+        return avatars.getOrRenderThumbnailWithCubismAlloc(gpa, io, self.config_dir, entry, explicit_cubism);
     }
 
     pub fn selectAvatarById(

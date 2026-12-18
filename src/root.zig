@@ -1,4 +1,3 @@
-const builtin = @import("builtin");
 const std = @import("std");
 const build_options = @import("build_options");
 pub const prop = @import("prop");
@@ -15,77 +14,15 @@ pub const web = @import("web/mod.zig");
 
 pub const version = build_options.version;
 
-pub const default_live2d_model_candidates = [_][]const u8{
-    "Hiyori/Hiyori.model3.json",
-    "hiyori_pro_zh/runtime/hiyori_pro_t11.model3.json",
-};
+pub const default_live2d_model_candidates = live2d.sdk_assets.default_model_candidates;
 
 pub const LoadOutcome = enum {
     loaded_requested,
     loaded_default_hiyori,
-    fallback_hiyori,
-    fallback_procedural,
 };
 
 pub fn platformCubismLibName() []const u8 {
-    return switch (builtin.os.tag) {
-        .macos => "libLive2DCubismCore.dylib",
-        .windows => "Live2DCubismCore.dll",
-        else => "libLive2DCubismCore.so",
-    };
-}
-
-fn tryExistingPathAlloc(gpa: std.mem.Allocator, io: std.Io, parts: []const []const u8) ?[]u8 {
-    const joined = std.fs.path.resolve(gpa, parts) catch return null;
-    if (std.Io.Dir.cwd().access(io, joined, .{})) |_| {
-        return joined;
-    } else |_| {
-        gpa.free(joined);
-        return null;
-    }
-}
-
-fn resolveLive2dRelativeAsset(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    environ_map: ?*const std.process.Environ.Map,
-    rel_under_live2d: []const u8,
-) ?[]u8 {
-    if (tryExistingPathAlloc(gpa, io, &.{ "assets", "live2d", rel_under_live2d })) |found| {
-        return found;
-    }
-
-    if (std.process.executableDirPathAlloc(io, gpa)) |exe_dir| {
-        defer gpa.free(exe_dir);
-        const rel_prefixes = [_][]const []const u8{
-            &.{ exe_dir, "assets", "live2d", rel_under_live2d },
-            &.{ exe_dir, "..", "assets", "live2d", rel_under_live2d },
-            &.{ exe_dir, "..", "..", "assets", "live2d", rel_under_live2d },
-        };
-        for (rel_prefixes) |parts| {
-            if (tryExistingPathAlloc(gpa, io, parts)) |found| {
-                return found;
-            }
-        }
-    } else |_| {}
-
-    if (environ_map) |env| {
-        if (env.get("XDG_DATA_HOME")) |xdg| {
-            if (xdg.len > 0) {
-                if (tryExistingPathAlloc(gpa, io, &.{ xdg, "puppet", "live2d", rel_under_live2d })) |found| {
-                    return found;
-                }
-            }
-        }
-        if (env.get("HOME")) |home| {
-            if (home.len > 0) {
-                if (tryExistingPathAlloc(gpa, io, &.{ home, ".local", "share", "puppet", "live2d", rel_under_live2d })) |found| {
-                    return found;
-                }
-            }
-        }
-    }
-    return null;
+    return live2d.sdk_assets.platformCubismLibName();
 }
 
 pub fn resolveDefaultCubismLibPath(
@@ -93,7 +30,7 @@ pub fn resolveDefaultCubismLibPath(
     io: std.Io,
     environ_map: ?*const std.process.Environ.Map,
 ) ?[]u8 {
-    return resolveLive2dRelativeAsset(gpa, io, environ_map, platformCubismLibName());
+    return live2d.sdk_assets.resolveDefaultCubismLibPathAlloc(gpa, io, environ_map);
 }
 
 pub fn resolveDefaultLive2dModelPath(
@@ -101,12 +38,7 @@ pub fn resolveDefaultLive2dModelPath(
     io: std.Io,
     environ_map: ?*const std.process.Environ.Map,
 ) ?[]u8 {
-    for (default_live2d_model_candidates) |cand| {
-        if (resolveLive2dRelativeAsset(gpa, io, environ_map, cand)) |found| {
-            return found;
-        }
-    }
-    return null;
+    return live2d.sdk_assets.resolveDefaultModelPathAlloc(gpa, io, environ_map);
 }
 
 comptime {
@@ -142,6 +74,9 @@ pub const PuppetRuntime = struct {
     pacer: desktop.frame_pacer.FramePacer,
     headpat: core.avatar.HeadpatController = .{},
     hovering_head: bool = false,
+    allow_sdk_bootstrap: bool = false,
+    sdk_bootstrapped: bool = false,
+    last_load_error: ?[]const u8 = null,
     active_model_kind: core.avatar.AvatarModelType = .live2d,
     active_model_path_buf: [core.settings.path_capacity]u8 = @splat(0),
     active_model_path_len: usize = 0,
@@ -171,7 +106,7 @@ pub const PuppetRuntime = struct {
             .seed = @truncate(seed ^ 0xA5A55A5A),
         });
 
-        var out: PuppetRuntime = .{
+        const out: PuppetRuntime = .{
             .gpa = gpa,
             .settings = settings,
             .acp_engine = .{
@@ -188,7 +123,6 @@ pub const PuppetRuntime = struct {
             .active_model_kind = settings.model.kind,
             .last_step_ms = now_ms,
         };
-        out.setActiveModel(settings.model.kind, settings.model.modelPath());
         return out;
     }
 
@@ -249,16 +183,34 @@ pub const PuppetRuntime = struct {
     }
 
     pub fn loadModelFile(self: *PuppetRuntime, io: std.Io, path: []const u8) !void {
+        return self.loadModelFileWithEnv(io, null, path);
+    }
+
+    pub fn loadModelFileWithEnv(
+        self: *PuppetRuntime,
+        io: std.Io,
+        environ_map: ?*const std.process.Environ.Map,
+        path: []const u8,
+    ) !void {
         if (endsWithIgnoreCase(path, ".vrm") or endsWithIgnoreCase(path, ".glb")) {
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, self.gpa, .limited(128 * 1024 * 1024));
             defer self.gpa.free(bytes);
             try self.vrm_avatar.loadGlb(bytes);
+            const tris = try self.vrm_avatar.projectTriangles(
+                @floatFromInt(@max(@as(u32, 160), self.settings.window.width)),
+                @floatFromInt(@max(@as(u32, 160), self.settings.window.height)),
+            );
+            if (tris.len == 0) return error.EmptyVrmMesh;
+            self.live2d_avatar.unloadModel();
             self.settings.model.kind = .vrm;
             self.settings.model.setModelPath(path);
             self.setActiveModel(.vrm, path);
         } else {
-            self.ensureCubismLoaded(io, null);
+            self.ensureCubismLoaded(io, environ_map);
             try self.live2d_avatar.loadModelFromFile(io, path);
+            _ = try self.live2d_avatar.step(.{ .dt = 0.0, .emotion = self.acp_engine.emotion });
+            if (self.live2d_avatar.drawables.items.len == 0) return error.EmptyLive2dDrawables;
+            self.vrm_avatar.unloadModel();
             self.settings.model.kind = .live2d;
             self.settings.model.setModelPath(path);
             self.setActiveModel(.live2d, path);
@@ -269,6 +221,7 @@ pub const PuppetRuntime = struct {
         if (self.active_model_kind != .live2d) return null;
         if (self.live2d_avatar.cubism_model == null) return null;
         if (self.live2d_avatar.textures.items.len == 0) return null;
+        if (self.live2d_avatar.drawables.items.len == 0) return null;
         return self.live2d_avatar.renderScene();
     }
 
@@ -280,7 +233,7 @@ pub const PuppetRuntime = struct {
     pub fn hasRenderableScene(self: *const PuppetRuntime) bool {
         return switch (self.active_model_kind) {
             .live2d => self.live2dScene() != null,
-            .vrm => self.vrm_avatar.asset != null,
+            .vrm => self.vrm_avatar.asset != null and self.vrm_avatar.projected_triangles.items.len > 0,
         };
     }
 
@@ -308,19 +261,53 @@ pub const PuppetRuntime = struct {
         }
     }
 
-    fn ensureCubismLoaded(self: *PuppetRuntime, io: std.Io, environ_map: ?*const std.process.Environ.Map) void {
-        if (self.live2d_avatar.cubism_lib != null) return;
+    fn tryOpenLocalCubism(
+        self: *PuppetRuntime,
+        io: std.Io,
+        environ_map: ?*const std.process.Environ.Map,
+    ) bool {
+        if (self.live2d_avatar.cubism_lib != null) return true;
         const explicit = self.settings.model.cubismLibPath();
-        if (explicit.len > 0 and self.live2d_avatar.tryLoadCubismCore(explicit)) {
-            return;
+        if (explicit.len > 0 and self.live2d_avatar.tryLoadCubismCoreOptions(.{
+            .explicit_path = explicit,
+            .gpa = self.gpa,
+            .io = io,
+            .environ_map = environ_map,
+        })) {
+            return true;
         }
         if (resolveDefaultCubismLibPath(self.gpa, io, environ_map)) |lib_path| {
             defer self.gpa.free(lib_path);
-            if (self.live2d_avatar.tryLoadCubismCore(lib_path)) {
-                return;
+            if (self.live2d_avatar.tryLoadCubismCoreOptions(.{
+                .explicit_path = lib_path,
+                .gpa = self.gpa,
+                .io = io,
+                .environ_map = environ_map,
+            })) {
+                return true;
             }
         }
-        _ = self.live2d_avatar.tryLoadCubismCore(null);
+        return self.live2d_avatar.tryLoadCubismCoreOptions(.{
+            .gpa = self.gpa,
+            .io = io,
+            .environ_map = environ_map,
+        });
+    }
+
+    pub fn cubismLoadedPath(self: *const PuppetRuntime) []const u8 {
+        if (self.live2d_avatar.cubism_lib == null) return "";
+        return self.live2d_avatar.cubism_diagnostics.loadedPath();
+    }
+
+    fn ensureCubismLoaded(self: *PuppetRuntime, io: std.Io, environ_map: ?*const std.process.Environ.Map) void {
+        if (self.tryOpenLocalCubism(io, environ_map)) return;
+        if (self.allow_sdk_bootstrap) {
+            const prov = live2d.sdk_assets.ensureSdkProvisionedDetailed(self.gpa, io, environ_map, true, false);
+            if (prov.bootstrapped) self.sdk_bootstrapped = true;
+            if (prov.ok) {
+                _ = self.tryOpenLocalCubism(io, environ_map);
+            }
+        }
     }
 
     pub fn loadDefaultHiyori(
@@ -329,43 +316,67 @@ pub const PuppetRuntime = struct {
         environ_map: ?*const std.process.Environ.Map,
     ) !void {
         self.ensureCubismLoaded(io, environ_map);
-        const hiyori_path = resolveDefaultLive2dModelPath(self.gpa, io, environ_map) orelse return error.DefaultHiyoriNotFound;
-        defer self.gpa.free(hiyori_path);
-        try self.live2d_avatar.loadModelFromFile(io, hiyori_path);
-        self.setActiveModel(.live2d, hiyori_path);
+        var hiyori_path = resolveDefaultLive2dModelPath(self.gpa, io, environ_map);
+        if (hiyori_path == null and self.allow_sdk_bootstrap) {
+            const prov = live2d.sdk_assets.ensureSdkProvisionedDetailed(
+                self.gpa,
+                io,
+                environ_map,
+                self.live2d_avatar.cubism_lib == null,
+                true,
+            );
+            if (prov.bootstrapped) self.sdk_bootstrapped = true;
+            if (prov.ok) {
+                _ = self.tryOpenLocalCubism(io, environ_map);
+                hiyori_path = resolveDefaultLive2dModelPath(self.gpa, io, environ_map);
+            }
+        }
+        const model_path = hiyori_path orelse return error.DefaultHiyoriNotFound;
+        defer self.gpa.free(model_path);
+        try self.live2d_avatar.loadModelFromFile(io, model_path);
+        _ = try self.live2d_avatar.step(.{ .dt = 0.0, .emotion = self.acp_engine.emotion });
+        if (self.live2d_avatar.drawables.items.len == 0) return error.EmptyLive2dDrawables;
+        self.vrm_avatar.unloadModel();
+        self.setActiveModel(.live2d, model_path);
     }
 
-    pub fn loadModelWithFallback(
+    pub fn loadModel(
         self: *PuppetRuntime,
         io: std.Io,
         environ_map: ?*const std.process.Environ.Map,
         requested_path: ?[]const u8,
-    ) LoadOutcome {
-        self.ensureCubismLoaded(io, environ_map);
+    ) !LoadOutcome {
+        self.last_load_error = null;
+
         if (requested_path) |raw| {
             const path = std.mem.trim(u8, raw, " \t\r\n");
             if (path.len > 0) {
-                if (self.loadModelFile(io, path)) |_| {
-                    if (self.hasRenderableScene()) {
-                        return .loaded_requested;
-                    }
-                } else |_| {}
-
-                if (self.loadDefaultHiyori(io, environ_map)) |_| {
-                    if (self.hasRenderableScene()) {
-                        return .fallback_hiyori;
-                    }
-                } else |_| {}
-                return .fallback_procedural;
+                self.loadModelFileWithEnv(io, environ_map, path) catch |err| {
+                    self.last_load_error = @errorName(err);
+                    return err;
+                };
+                if (!self.hasRenderableScene()) {
+                    self.last_load_error = "EmptyRenderableScene";
+                    return error.EmptyRenderableScene;
+                }
+                return .loaded_requested;
             }
         }
 
-        if (self.loadDefaultHiyori(io, environ_map)) |_| {
-            if (self.hasRenderableScene()) {
-                return .loaded_default_hiyori;
-            }
-        } else |_| {}
-        return .fallback_procedural;
+        if (self.settings.model.kind == .vrm) {
+            self.last_load_error = "MissingVrmModelPath";
+            return error.MissingVrmModelPath;
+        }
+
+        self.loadDefaultHiyori(io, environ_map) catch |err| {
+            self.last_load_error = @errorName(err);
+            return err;
+        };
+        if (!self.hasRenderableScene()) {
+            self.last_load_error = "EmptyRenderableScene";
+            return error.EmptyRenderableScene;
+        }
+        return .loaded_default_hiyori;
     }
 
     pub fn ingestAcpLine(
@@ -495,7 +506,7 @@ test "PuppetRuntime integrates ACP v1/v2 updates, cadence lip-sync, avatar pose,
     }.property, .{});
 }
 
-test "PuppetRuntime loadModelWithFallback defaults to Hiyori and recovers on broken paths" {
+test "PuppetRuntime loadModel loads valid VRM or Hiyori and fails fast on invalid or missing models" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const gpa = std.testing.allocator;
@@ -515,44 +526,57 @@ test "PuppetRuntime loadModelWithFallback defaults to Hiyori and recovers on bro
                 break :blk true;
             };
 
-            const out_default = rt.loadModelWithFallback(io, null, null);
+            if (has_hiyori and has_core) {
+                const out_default = try rt.loadModel(io, null, null);
+                try std.testing.expectEqual(LoadOutcome.loaded_default_hiyori, out_default);
+                try std.testing.expect(rt.hasRenderableScene());
+            } else {
+                try std.testing.expectError(
+                    if (!has_hiyori) error.DefaultHiyoriNotFound else error.CubismCoreLibraryNotFound,
+                    rt.loadModel(io, null, null),
+                );
+            }
             try std.testing.expectEqualStrings("", rt.settings.model.modelPath());
 
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             const vrm_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/sample.vrm", .{tmp.sub_path});
             defer gpa.free(vrm_path);
-            const json_chunk = "{\"asset\":{\"version\":\"2.0\"}} ";
-            var glb: std.ArrayList(u8) = .empty;
-            defer glb.deinit(gpa);
-            try glb.appendSlice(gpa, "glTF");
-            var hdr_nums: [4]u8 = undefined;
-            std.mem.writeInt(u32, &hdr_nums, 2, .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            std.mem.writeInt(u32, &hdr_nums, @intCast(12 + 8 + json_chunk.len), .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            std.mem.writeInt(u32, &hdr_nums, @intCast(json_chunk.len), .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            std.mem.writeInt(u32, &hdr_nums, 0x4E4F534A, .little);
-            try glb.appendSlice(gpa, &hdr_nums);
-            try glb.appendSlice(gpa, json_chunk);
-            try tmp.dir.writeFile(io, .{ .sub_path = "sample.vrm", .data = glb.items });
+            var vrm_bin: [36]u8 = undefined;
+            const vrm_verts = [_]f32{ -0.2, 1.2, 0.0, 0.2, 1.2, 0.0, 0.0, 1.55, 0.0 };
+            for (vrm_verts, 0..) |f, i| {
+                std.mem.writeInt(u32, vrm_bin[i * 4 ..][0..4], @bitCast(f), .little);
+            }
+            const json_chunk =
+                "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," ++
+                "\"nodes\":[{\"name\":\"head\",\"mesh\":0}]," ++
+                "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]," ++
+                "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}]," ++
+                "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}";
+            const valid_glb = try vrm.gltf.buildSyntheticGlb(gpa, json_chunk, &vrm_bin);
+            defer gpa.free(valid_glb);
+            try tmp.dir.writeFile(io, .{ .sub_path = "sample.vrm", .data = valid_glb });
 
-            const out_vrm = rt.loadModelWithFallback(io, null, vrm_path);
+            const out_vrm = try rt.loadModel(io, null, vrm_path);
             try std.testing.expectEqual(LoadOutcome.loaded_requested, out_vrm);
             try std.testing.expectEqual(core.avatar.AvatarModelType.vrm, rt.active_model_kind);
             try std.testing.expect(rt.hasRenderableScene());
 
-            const out_broken = rt.loadModelWithFallback(io, null, "/nonexistent/broken.model3.json");
-            if (has_hiyori and has_core) {
-                try std.testing.expectEqual(LoadOutcome.loaded_default_hiyori, out_default);
-                try std.testing.expectEqual(LoadOutcome.fallback_hiyori, out_broken);
-                try std.testing.expectEqual(core.avatar.AvatarModelType.live2d, rt.active_model_kind);
-                try std.testing.expect(rt.hasRenderableScene());
-            } else {
-                try std.testing.expectEqual(LoadOutcome.fallback_procedural, out_default);
-                try std.testing.expectEqual(LoadOutcome.fallback_procedural, out_broken);
-            }
+            const empty_vrm_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/empty.vrm", .{tmp.sub_path});
+            defer gpa.free(empty_vrm_path);
+            const empty_glb = try vrm.gltf.buildSyntheticGlb(gpa, "{\"asset\":{\"version\":\"2.0\"}}", &.{});
+            defer gpa.free(empty_glb);
+            try tmp.dir.writeFile(io, .{ .sub_path = "empty.vrm", .data = empty_glb });
+            try std.testing.expectError(error.EmptyVrmMesh, rt.loadModel(io, null, empty_vrm_path));
+            try std.testing.expectEqualStrings("EmptyVrmMesh", rt.last_load_error.?);
+
+            try std.testing.expectError(error.FileNotFound, rt.loadModel(io, null, "/nonexistent/broken.model3.json"));
+            try std.testing.expectEqualStrings("FileNotFound", rt.last_load_error.?);
+
+            rt.settings.model.kind = .vrm;
+            rt.settings.model.setModelPath("");
+            try std.testing.expectError(error.MissingVrmModelPath, rt.loadModel(io, null, null));
+            try std.testing.expectEqualStrings("MissingVrmModelPath", rt.last_load_error.?);
         }
     }.property, .{ .trials = 1 });
 }

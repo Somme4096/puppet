@@ -1,7 +1,9 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
-const DynLib = @import("../core/mod.zig").dynlib.DynLib;
+const core_dynlib = @import("../core/mod.zig").dynlib;
+const DynLib = core_dynlib.DynLib;
+const sdk_assets = @import("sdk_assets.zig");
 
 extern "c" fn fflush(stream: ?*anyopaque) c_int;
 extern "c" fn close(fd: c_int) c_int;
@@ -81,18 +83,44 @@ pub const LoadDiagnostics = struct {
     status: LoadStatus = .library_not_found,
     missing_symbol: ?[]const u8 = null,
     attempted_count: usize = 0,
+    version: CsmVersion = 0,
+    loaded_path_buf: [512]u8 = @splat(0),
+    loaded_path_len: usize = 0,
+
+    pub fn loadedPath(self: *const LoadDiagnostics) []const u8 {
+        const len = @min(self.loaded_path_len, self.loaded_path_buf.len);
+        return self.loaded_path_buf[0..len];
+    }
+
+    pub fn setLoadedPath(self: *LoadDiagnostics, path: []const u8) void {
+        const len = @min(path.len, self.loaded_path_buf.len);
+        if (len > 0) {
+            @memcpy(self.loaded_path_buf[0..len], path[0..len]);
+        }
+        self.loaded_path_len = len;
+    }
 };
 
-pub const default_library_candidates = [_][]const u8{
-    "assets/live2d/libLive2DCubismCore.so",
-    "assets/live2d/libLive2DCubismCore.dylib",
-    "assets/live2d/Live2DCubismCore.dll",
-    "./libLive2DCubismCore.so",
-    "libLive2DCubismCore.so",
-    "/usr/local/lib/libLive2DCubismCore.so",
-    "/home/linuxbrew/.linuxbrew/lib/libLive2DCubismCore.so",
-    "libLive2DCubismCore.dylib",
-    "Live2DCubismCore.dll",
+pub fn formatCubismVersion(ver: CsmVersion, buf: []u8) []const u8 {
+    if (ver == 0) return "unknown";
+    const major = (ver >> 24) & 0xFF;
+    const minor = (ver >> 16) & 0xFF;
+    const patch = ver & 0xFFFF;
+    return std.fmt.bufPrint(buf, "{d}.{d}.{d} (0x{X:0>8})", .{ major, minor, patch, ver }) catch "unknown";
+}
+
+pub const default_candidates = core_dynlib.sharedLibraryCandidates(
+    builtin.os.tag,
+    builtin.abi,
+    "Live2DCubismCore",
+    null,
+);
+
+pub const OpenOptions = struct {
+    explicit_path: ?[]const u8 = null,
+    gpa: ?std.mem.Allocator = null,
+    io: ?std.Io = null,
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const Api = struct {
@@ -169,54 +197,128 @@ pub const Library = struct {
     api: Api,
 
     pub fn open(explicit_path: ?[]const u8, diagnostics: ?*LoadDiagnostics) LoadError!Library {
+        return openOptions(.{ .explicit_path = explicit_path }, diagnostics);
+    }
+
+    pub fn openOptions(options: OpenOptions, diagnostics: ?*LoadDiagnostics) LoadError!Library {
         ensureGlobalLibm();
         var diag: LoadDiagnostics = .{};
         defer if (diagnostics) |out| {
             out.* = diag;
         };
 
-        var opened: ?DynLib = null;
-        if (explicit_path) |path| {
+        const backing_alloc = options.gpa orelse std.heap.page_allocator;
+        var arena_state = std.heap.ArenaAllocator.init(backing_alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        if (options.explicit_path) |path| {
             if (path.len > 0) {
-                diag.attempted_count += 1;
-                if (DynLib.open(path)) |lib| {
-                    opened = lib;
-                } else |_| {
+                const opened = tryOpenFileOrDirCandidates(arena, path, &diag) orelse {
                     diag.status = .library_not_found;
                     return LoadError.CubismCoreLibraryNotFound;
+                };
+                return finalizeOpenedLibrary(opened, &diag);
+            }
+        }
+
+        if (sdk_assets.getEnvVar(options.environ_map, "PUPPET_CUBISM_PATH")) |env_path| {
+            const trimmed = std.mem.trim(u8, env_path, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (tryOpenFileOrDirCandidates(arena, trimmed, &diag)) |opened| {
+                    return finalizeOpenedLibrary(opened, &diag);
                 }
             }
         }
 
-        if (opened == null) {
-            for (default_library_candidates) |candidate| {
-                diag.attempted_count += 1;
-                if (DynLib.open(candidate)) |lib| {
-                    opened = lib;
-                    break;
-                } else |_| {}
+        const local_asset_dir = std.fs.path.join(arena, &.{ "assets", "live2d" }) catch null;
+        if (local_asset_dir) |dir| {
+            if (tryOpenDirCandidates(arena, dir, &diag)) |opened| {
+                return finalizeOpenedLibrary(opened, &diag);
             }
         }
 
-        var lib = opened orelse {
-            diag.status = .library_not_found;
-            return LoadError.CubismCoreLibraryNotFound;
-        };
-        errdefer lib.close();
-
-        const api = resolveApi(&lib, &diag) catch |err| {
-            diag.status = .symbol_missing;
-            return err;
-        };
-        if (api.csmSetLogFunction) |set_log| {
-            set_log(&silentCubismLog);
+        if (options.io) |io| {
+            if (std.process.executableDirPathAlloc(io, arena)) |exe_dir| {
+                const rel_dirs = [_][]const []const u8{
+                    &.{ exe_dir, "assets", "live2d" },
+                    &.{ exe_dir, "..", "assets", "live2d" },
+                    &.{ exe_dir, "..", "..", "assets", "live2d" },
+                };
+                for (rel_dirs) |parts| {
+                    if (std.fs.path.resolve(arena, parts)) |resolved_dir| {
+                        if (tryOpenDirCandidates(arena, resolved_dir, &diag)) |opened| {
+                            return finalizeOpenedLibrary(opened, &diag);
+                        }
+                    } else |_| {}
+                }
+            } else |_| {}
         }
 
-        diag.status = .loaded;
-        return .{
-            .dynlib = lib,
-            .api = api,
+        if (sdk_assets.collectUserLive2dDirsAlloc(arena, builtin.os.tag, options.environ_map)) |user_dirs| {
+            for (user_dirs) |dir| {
+                if (tryOpenDirCandidates(arena, dir, &diag)) |opened| {
+                    return finalizeOpenedLibrary(opened, &diag);
+                }
+            }
+        } else |_| {}
+
+        const SysLoaded = struct {
+            library: Library,
+            path_buf: [512]u8 = @splat(0),
+            path_len: usize = 0,
         };
+        const SysOpenErr = error{ LibraryNotFound, SymbolMissing };
+        const sys_helper = struct {
+            fn openCandidate(cand_path: []const u8) SysOpenErr!SysLoaded {
+                var dyn = DynLib.open(cand_path) catch return error.LibraryNotFound;
+                errdefer dyn.close();
+                var local_diag: LoadDiagnostics = .{};
+                const api = resolveApi(&dyn, &local_diag) catch return error.SymbolMissing;
+                if (api.csmSetLogFunction) |set_log| {
+                    set_log(&silentCubismLog);
+                }
+                var out: SysLoaded = .{
+                    .library = .{
+                        .dynlib = dyn,
+                        .api = api,
+                    },
+                };
+                const plen = @min(cand_path.len, out.path_buf.len);
+                if (plen > 0) {
+                    @memcpy(out.path_buf[0..plen], cand_path[0..plen]);
+                }
+                out.path_len = plen;
+                return out;
+            }
+        };
+
+        diag.attempted_count += 1;
+        if (core_dynlib.loadSystemLibrary(
+            SysLoaded,
+            SysOpenErr,
+            default_candidates,
+            .{
+                .gpa = options.gpa,
+                .io = options.io,
+                .environ_map = options.environ_map,
+            },
+            sys_helper.openCandidate,
+        )) |loaded| {
+            diag.status = .loaded;
+            diag.version = loaded.library.api.csmGetVersion();
+            diag.setLoadedPath(loaded.path_buf[0..loaded.path_len]);
+            return loaded.library;
+        } else |err| switch (err) {
+            error.SymbolMissing => {
+                diag.status = .symbol_missing;
+                return LoadError.CubismCoreSymbolMissing;
+            },
+            error.LibraryNotFound => {
+                diag.status = .library_not_found;
+                return LoadError.CubismCoreLibraryNotFound;
+            },
+        }
     }
 
     pub fn close(self: *Library) void {
@@ -227,6 +329,55 @@ pub const Library = struct {
         return self.api.csmGetVersion();
     }
 };
+
+fn finalizeOpenedLibrary(opened: DynLib, diag: *LoadDiagnostics) LoadError!Library {
+    var lib = opened;
+    errdefer lib.close();
+
+    const api = resolveApi(&lib, diag) catch |err| {
+        diag.status = .symbol_missing;
+        diag.loaded_path_len = 0;
+        return err;
+    };
+    if (api.csmSetLogFunction) |set_log| {
+        set_log(&silentCubismLog);
+    }
+    diag.status = .loaded;
+    diag.version = api.csmGetVersion();
+    return .{
+        .dynlib = lib,
+        .api = api,
+    };
+}
+
+fn tryOpenDirCandidates(
+    arena: std.mem.Allocator,
+    dir: []const u8,
+    diag: *LoadDiagnostics,
+) ?DynLib {
+    for (default_candidates) |cand| {
+        const joined = std.fs.path.join(arena, &.{ dir, cand }) catch continue;
+        diag.attempted_count += 1;
+        if (DynLib.open(joined)) |lib| {
+            diag.setLoadedPath(joined);
+            return lib;
+        } else |_| {}
+    }
+    return null;
+}
+
+fn tryOpenFileOrDirCandidates(
+    arena: std.mem.Allocator,
+    path: []const u8,
+    diag: *LoadDiagnostics,
+) ?DynLib {
+    diag.attempted_count += 1;
+    if (DynLib.open(path)) |lib| {
+        diag.setLoadedPath(path);
+        return lib;
+    } else |_| {}
+    return tryOpenDirCandidates(arena, path, diag);
+}
 
 fn resolveSymbol(
     lib: *DynLib,

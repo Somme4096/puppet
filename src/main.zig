@@ -22,7 +22,10 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
 
-    try runDesktop(gpa, io, init.environ_map);
+    runDesktop(gpa, io, init.environ_map) catch |err| switch (err) {
+        error.FatalReported => std.process.exit(1),
+        else => return err,
+    };
 }
 
 fn printStream(io: std.Io, file: std.Io.File, comptime fmt: []const u8, args: anytype) !void {
@@ -48,6 +51,145 @@ const startup_banner =
     \\/_/    \____/_/   /_/   /_____/ /_/
 ;
 
+pub const StartupReport = struct {
+    version: []const u8,
+    config_path: []const u8 = "",
+    config_loaded_files: usize = 1,
+    config_bootstrapped: bool = false,
+    video_driver: []const u8 = "unknown",
+    window_width: u32,
+    window_height: u32,
+    window_pos_x: i32 = 64,
+    window_pos_y: i32 = 64,
+    window_borderless: bool = true,
+    window_always_on_top: bool = true,
+    window_click_through: bool = false,
+    cubism_loaded: bool = false,
+    cubism_version: u32 = 0,
+    cubism_path: []const u8 = "",
+    cubism_status: puppet.live2d.cubism_dyn.LoadStatus = .library_not_found,
+    cubism_probes: usize = 0,
+    cubism_missing_symbol: ?[]const u8 = null,
+    sdk_bootstrapped: bool = false,
+    requested_kind: puppet.core.avatar.AvatarModelType = .live2d,
+    requested_path: []const u8 = "",
+    active_kind: puppet.core.avatar.AvatarModelType,
+    active_path: []const u8,
+    load_outcome: puppet.LoadOutcome = .loaded_requested,
+    texture_count: usize = 0,
+    drawable_count: usize = 0,
+    has_physics: bool = false,
+    idle_motion_count: usize = 0,
+    expression_count: usize = 0,
+    active_fps: u16 = 60,
+    idle_fps: u16 = 20,
+    idle_timeout_sec: f32 = 3.0,
+    pause_when_occluded: bool = true,
+    acp_enabled: bool = true,
+    acp_protocol: puppet.core.settings.AcpProtocolPreference = .auto,
+    acp_running: bool = false,
+    acp_command: []const u8 = "",
+    webui_url: []const u8,
+};
+
+fn kindLabel(kind: puppet.core.avatar.AvatarModelType) []const u8 {
+    return switch (kind) {
+        .live2d => "Live2D",
+        .vrm => "VRM",
+    };
+}
+
+pub fn formatVerboseStartupStatusAlloc(
+    gpa: std.mem.Allocator,
+    report: StartupReport,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    try w.print("{s}\n\nStarting puppet v{s}...\n\n", .{ startup_banner, report.version });
+
+    if (report.config_path.len > 0) {
+        try w.print(
+            "Config: {s} ({d} loaded file(s), bootstrapped={any})\n",
+            .{ report.config_path, report.config_loaded_files, report.config_bootstrapped },
+        );
+    }
+
+    try w.print(
+        "Display: driver={s}, Window size {d}x{d} at ({d}, {d}), borderless={any}, always_on_top={any}, click_through={any}\n",
+        .{
+            if (report.video_driver.len > 0) report.video_driver else "unknown",
+            report.window_width,
+            report.window_height,
+            report.window_pos_x,
+            report.window_pos_y,
+            report.window_borderless,
+            report.window_always_on_top,
+            report.window_click_through,
+        },
+    );
+
+    if (report.cubism_loaded) {
+        var ver_buf: [48]u8 = undefined;
+        const ver_str = puppet.live2d.cubism_dyn.formatCubismVersion(report.cubism_version, &ver_buf);
+        const shown_lib = if (report.cubism_path.len > 0) report.cubism_path else "(system dynamic linker)";
+        try w.print(
+            "CubismCore: loaded v{s} from {s} (bootstrapped={any})\n",
+            .{ ver_str, shown_lib, report.sdk_bootstrapped },
+        );
+    } else {
+        if (report.cubism_missing_symbol) |sym| {
+            try w.print(
+                "CubismCore: unavailable (status={s}, probes={d}, missing_symbol={s})\n",
+                .{ @tagName(report.cubism_status), report.cubism_probes, sym },
+            );
+        } else {
+            try w.print(
+                "CubismCore: unavailable (status={s}, probes={d})\n",
+                .{ @tagName(report.cubism_status), report.cubism_probes },
+            );
+        }
+    }
+
+    const req_target = if (report.requested_path.len > 0) report.requested_path else "(built-in default Hiyori)";
+    try w.print("Model requested: {s} ({s})\n", .{ kindLabel(report.requested_kind), req_target });
+
+    if (report.active_kind == .live2d and report.active_path.len > 0) {
+        try w.print(
+            "Model status: outcome={s}, textures={d}, drawables={d}, physics={any}, idle_motions={d}, expressions={d}\n",
+            .{
+                @tagName(report.load_outcome),
+                report.texture_count,
+                report.drawable_count,
+                report.has_physics,
+                report.idle_motion_count,
+                report.expression_count,
+            },
+        );
+    } else {
+        try w.print("Model status: outcome={s}\n", .{@tagName(report.load_outcome)});
+    }
+
+    const active_label = kindLabel(report.active_kind);
+    const active_shown = if (report.active_path.len > 0) report.active_path else "(built-in default Hiyori)";
+    try w.print("Using {s} model at {s}\n", .{ active_label, active_shown });
+
+    try w.print(
+        "Pacer: active={d}fps, idle={d}fps, idle_timeout={d:.1}s, pause_occluded={any}\n",
+        .{ report.active_fps, report.idle_fps, report.idle_timeout_sec, report.pause_when_occluded },
+    );
+
+    const shown_cmd = if (report.acp_command.len > 0) report.acp_command else "(none)";
+    try w.print(
+        "ACP: enabled={any}, protocol={s}, running={any}, command={s}\n",
+        .{ report.acp_enabled, @tagName(report.acp_protocol), report.acp_running, shown_cmd },
+    );
+
+    try w.print("WebUI launched at {s}\n", .{report.webui_url});
+    return out.toOwnedSlice();
+}
+
 pub fn formatStartupStatusAlloc(
     gpa: std.mem.Allocator,
     version: []const u8,
@@ -57,21 +199,169 @@ pub fn formatStartupStatusAlloc(
     window_width: u32,
     window_height: u32,
 ) ![]u8 {
-    const kind_label = switch (model_kind) {
-        .live2d => "Live2D",
-        .vrm => "VRM",
-    };
-    const model_line = if (model_path.len > 0)
-        try std.fmt.allocPrint(gpa, "Using {s} model at {s}", .{ kind_label, model_path })
-    else
-        try std.fmt.allocPrint(gpa, "Using {s} procedural fallback", .{kind_label});
-    defer gpa.free(model_line);
+    return formatVerboseStartupStatusAlloc(gpa, .{
+        .version = version,
+        .window_width = window_width,
+        .window_height = window_height,
+        .requested_kind = model_kind,
+        .requested_path = model_path,
+        .active_kind = model_kind,
+        .active_path = model_path,
+        .load_outcome = if (model_path.len > 0) .loaded_requested else .loaded_default_hiyori,
+        .webui_url = webui_url,
+    });
+}
 
-    return std.fmt.allocPrint(
-        gpa,
-        "{s}\n\nStarting puppet v{s}...\n\n{s}\nWindow size {d}x{d}\nWebUI launched at {s}\n",
-        .{ startup_banner, version, model_line, window_width, window_height, webui_url },
+pub const ModelLoadErrorReport = struct {
+    phase: []const u8 = "startup",
+    requested_kind: puppet.core.avatar.AvatarModelType = .live2d,
+    requested_path: []const u8 = "",
+    error_name: []const u8,
+    config_path: []const u8 = "",
+    cubism_loaded: bool = false,
+    cubism_version: u32 = 0,
+    cubism_path: []const u8 = "",
+    cubism_status: puppet.live2d.cubism_dyn.LoadStatus = .library_not_found,
+    cubism_probes: usize = 0,
+    cubism_missing_symbol: ?[]const u8 = null,
+    sdk_bootstrapped: bool = false,
+};
+
+fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn inferRequestedKind(
+    fallback_kind: puppet.core.avatar.AvatarModelType,
+    path: []const u8,
+) puppet.core.avatar.AvatarModelType {
+    if (endsWithIgnoreCase(path, ".vrm") or endsWithIgnoreCase(path, ".glb")) return .vrm;
+    if (endsWithIgnoreCase(path, ".model3.json") or endsWithIgnoreCase(path, ".moc3")) return .live2d;
+    return fallback_kind;
+}
+
+pub fn formatModelLoadErrorAlloc(
+    gpa: std.mem.Allocator,
+    report: ModelLoadErrorReport,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    const eff_kind = inferRequestedKind(report.requested_kind, report.requested_path);
+    const target = if (report.requested_path.len > 0)
+        report.requested_path
+    else switch (eff_kind) {
+        .live2d => "(built-in default Hiyori)",
+        .vrm => "(unconfigured VRM model_path)",
+    };
+
+    try w.print(
+        "puppet avatar error ({s}): failed to load {s} model {s}: {s}\n",
+        .{ report.phase, kindLabel(eff_kind), target, report.error_name },
     );
+
+    if (eff_kind == .live2d) {
+        if (report.cubism_loaded) {
+            var ver_buf: [48]u8 = undefined;
+            const ver_str = puppet.live2d.cubism_dyn.formatCubismVersion(report.cubism_version, &ver_buf);
+            const shown_lib = if (report.cubism_path.len > 0) report.cubism_path else "(system dynamic linker)";
+            try w.print(
+                "  CubismCore: loaded v{s} from {s} (bootstrapped={any})\n",
+                .{ ver_str, shown_lib, report.sdk_bootstrapped },
+            );
+        } else if (report.cubism_missing_symbol) |sym| {
+            try w.print(
+                "  CubismCore: unavailable (status={s}, probes={d}, missing_symbol={s}, bootstrapped={any})\n",
+                .{ @tagName(report.cubism_status), report.cubism_probes, sym, report.sdk_bootstrapped },
+            );
+        } else {
+            try w.print(
+                "  CubismCore: unavailable (status={s}, probes={d}, bootstrapped={any})\n",
+                .{ @tagName(report.cubism_status), report.cubism_probes, report.sdk_bootstrapped },
+            );
+        }
+    }
+
+    if (std.mem.eql(u8, report.error_name, "CubismCoreLibraryNotFound") or
+        std.mem.eql(u8, report.error_name, "MissingRequiredSymbol") or
+        std.mem.eql(u8, report.error_name, "InvalidCoreVersion"))
+    {
+        try w.print(
+            "  Hint: install {s}, set PUPPET_CUBISM_PATH or model.cubism_lib_path, or run 'zig build fetch-live2d'.\n",
+            .{puppet.platformCubismLibName()},
+        );
+    } else if (std.mem.eql(u8, report.error_name, "DefaultHiyoriNotFound")) {
+        try w.print(
+            "  Hint: set model.model_path in config.toml or allow Live2D SDK provisioning into $XDG_DATA_HOME/puppet/live2d.\n",
+            .{},
+        );
+    } else if (std.mem.eql(u8, report.error_name, "MissingVrmModelPath")) {
+        try w.print(
+            "  Hint: model.kind is set to 'vrm', set a valid .vrm or .glb path in model.model_path.\n",
+            .{},
+        );
+    } else if (std.mem.eql(u8, report.error_name, "FileNotFound") or
+        std.mem.eql(u8, report.error_name, "AccessDenied") or
+        std.mem.eql(u8, report.error_name, "NotDir"))
+    {
+        try w.print(
+            "  Hint: verify that the model path and all referenced asset files exist and are readable.\n",
+            .{},
+        );
+    } else if (eff_kind == .vrm) {
+        try w.print(
+            "  Hint: verify that the VRM or GLB file is a valid glTF 2.0 binary containing at least one visible triangle mesh.\n",
+            .{},
+        );
+    } else {
+        try w.print(
+            "  Hint: verify that the .model3.json file references a valid .moc3 binary and non-empty texture set.\n",
+            .{},
+        );
+    }
+
+    if (report.config_path.len > 0) {
+        try w.print("  Config: {s}\n", .{report.config_path});
+    }
+    return out.toOwnedSlice();
+}
+
+fn emitFatalModelError(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    phase: []const u8,
+    requested_kind: puppet.core.avatar.AvatarModelType,
+    requested_path: []const u8,
+    error_name: []const u8,
+    config_path: []const u8,
+    rt: *const puppet.PuppetRuntime,
+) void {
+    const c_diag = &rt.live2d_avatar.cubism_diagnostics;
+    if (formatModelLoadErrorAlloc(gpa, .{
+        .phase = phase,
+        .requested_kind = requested_kind,
+        .requested_path = requested_path,
+        .error_name = error_name,
+        .config_path = config_path,
+        .cubism_loaded = rt.live2d_avatar.cubism_lib != null,
+        .cubism_version = c_diag.version,
+        .cubism_path = rt.cubismLoadedPath(),
+        .cubism_status = c_diag.status,
+        .cubism_probes = c_diag.attempted_count,
+        .cubism_missing_symbol = c_diag.missing_symbol,
+        .sdk_bootstrapped = rt.sdk_bootstrapped,
+    })) |msg| {
+        defer gpa.free(msg);
+        printStderr(io, "{s}", .{msg}) catch {};
+    } else |_| {
+        printStderr(
+            io,
+            "puppet avatar error ({s}): failed to load {s} model {s}: {s}\n",
+            .{ phase, kindLabel(requested_kind), requested_path, error_name },
+        ) catch {};
+    }
 }
 
 fn openUrlInBrowser(io: std.Io, url: []const u8) void {
@@ -95,7 +385,7 @@ fn loadConfiguredModel(
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
     rt: *puppet.PuppetRuntime,
-) puppet.LoadOutcome {
+) !puppet.LoadOutcome {
     var req_buf: [puppet.core.settings.path_capacity]u8 = undefined;
     const cur = rt.settings.model.modelPath();
     const req: ?[]const u8 = if (cur.len > 0) blk: {
@@ -103,7 +393,7 @@ fn loadConfiguredModel(
         @memcpy(req_buf[0..len], cur[0..len]);
         break :blk req_buf[0..len];
     } else null;
-    return rt.loadModelWithFallback(io, environ_map, req);
+    return rt.loadModel(io, environ_map, req);
 }
 
 fn buildVrmMeshSlice(
@@ -112,15 +402,15 @@ fn buildVrmMeshSlice(
     win_cfg: puppet.core.settings.WindowSettings,
     verts: *std.ArrayList(puppet.desktop.sdl3_abi.SDL_Vertex),
     indices: *std.ArrayList(c_int),
-) ?puppet.desktop.sdl3_app.MeshSlice {
+) !?puppet.desktop.sdl3_app.MeshSlice {
     if (rt.active_model_kind != .vrm) return null;
     verts.clearRetainingCapacity();
     indices.clearRetainingCapacity();
 
     const win_w: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.width));
     const win_h: f32 = @floatFromInt(@max(@as(u32, 160), win_cfg.height));
-    const tris = rt.vrm_avatar.projectTriangles(win_w, win_h) catch return null;
-    if (tris.len == 0) return null;
+    const tris = try rt.vrm_avatar.projectTriangles(win_w, win_h);
+    if (tris.len == 0) return error.EmptyProjectedVrmMesh;
 
     const scale = puppet.core.avatar.clampRange(rt.settings.model.scale, 0.25, 4.0);
     const cx = win_w * 0.5;
@@ -129,8 +419,8 @@ fn buildVrmMeshSlice(
     const shift_y = -puppet.core.avatar.clampRange(rt.settings.model.offset_y, -2.0, 2.0) * win_h * 0.25;
     const op = puppet.core.avatar.clampRange(win_cfg.opacity, 0.1, 1.0);
 
-    verts.ensureTotalCapacity(gpa, tris.len * 3) catch return null;
-    indices.ensureTotalCapacity(gpa, tris.len * 3) catch return null;
+    try verts.ensureTotalCapacity(gpa, tris.len * 3);
+    try indices.ensureTotalCapacity(gpa, tris.len * 3);
 
     for (tris) |tri| {
         const col: puppet.desktop.sdl3_abi.SDL_FColor = .{
@@ -193,15 +483,15 @@ fn runDesktop(
         &diag,
     ) catch |err| {
         if (diag.message.len > 0) {
-            try printStderr(
+            printStderr(
                 io,
                 "puppet config error ({s}:{d}): {s}\n",
                 .{ primary_path, diag.line, diag.message },
-            );
+            ) catch {};
         } else {
-            try printStderr(io, "puppet config error ({s}): {s}\n", .{ primary_path, @errorName(err) });
+            printStderr(io, "puppet config error ({s}): {s}\n", .{ primary_path, @errorName(err) }) catch {};
         }
-        return err;
+        return error.FatalReported;
     };
     defer config_store.deinit();
 
@@ -209,15 +499,16 @@ fn runDesktop(
     const start_ms = @as(u64, @intCast(@max(0, std.Io.Clock.awake.now(io).toMilliseconds())));
     var rt = try puppet.PuppetRuntime.init(gpa, initial_settings, 0x5055_5050_4554_0002, start_ms);
     defer rt.deinit();
+    rt.allow_sdk_bootstrap = true;
 
     const ModelLoadJob = struct {
         io: std.Io,
         environ_map: *const std.process.Environ.Map,
         rt: *puppet.PuppetRuntime,
-        outcome: puppet.LoadOutcome = .fallback_procedural,
+        result: anyerror!puppet.LoadOutcome = error.ModelNotLoaded,
 
         fn run(job: *@This()) void {
-            job.outcome = loadConfiguredModel(job.io, job.environ_map, job.rt);
+            job.result = loadConfiguredModel(job.io, job.environ_map, job.rt);
         }
     };
 
@@ -234,19 +525,34 @@ fn runDesktop(
     }
 
     const sdl_path_slice = app_init_settings.window.sdlPath();
-    var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, app_init_settings, .{
+    var app = puppet.desktop.sdl3_app.DesktopApp.init(gpa, app_init_settings, .{
         .auto_size_window = !had_existing_primary or isDefaultWindowDimensions(initial_settings.window),
         .sdl_path = if (sdl_path_slice.len > 0) sdl_path_slice else null,
         .io = io,
         .environ_map = environ_map,
-    });
+    }) catch |err| {
+        printStderr(io, "puppet desktop init error: {s}\n", .{@errorName(err)}) catch {};
+        return error.FatalReported;
+    };
     defer app.deinit();
 
     if (load_thread) |th| {
         th.join();
         load_thread = null;
     }
-    var load_outcome = load_job.outcome;
+    var load_outcome = load_job.result catch |err| {
+        emitFatalModelError(
+            gpa,
+            io,
+            "startup",
+            initial_settings.model.kind,
+            initial_settings.model.modelPath(),
+            @errorName(err),
+            primary_path,
+            &rt,
+        );
+        return error.FatalReported;
+    };
 
     var synced_settings = app.settings;
     synced_settings.model = rt.settings.model;
@@ -257,6 +563,8 @@ fn runDesktop(
     defer acp_runner.deinit();
     acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
+    const config_loaded_files_count = config_store.loaded.loaded_files.len;
+
     config_store.updateStatus(io, .{
         .fps = @floatFromInt(rt.settings.performance.active_fps),
         .target_fps = rt.settings.performance.active_fps,
@@ -265,7 +573,11 @@ fn runDesktop(
         .activity = rt.acp_engine.activity,
         .model_kind = rt.active_model_kind,
         .model_path = rt.activeModelPath(),
+        .requested_model_path = rt.settings.model.modelPath(),
         .load_outcome = @tagName(load_outcome),
+        .last_load_error = rt.last_load_error orelse "",
+        .cubism_loaded = rt.live2d_avatar.cubism_lib != null,
+        .cubism_lib_path = rt.cubismLoadedPath(),
         .window_width = app.settings.window.width,
         .window_height = app.settings.window.height,
         .acp_running = acp_runner.isRunning(),
@@ -291,19 +603,63 @@ fn runDesktop(
             null;
         defer if (abs_model_path) |p| gpa.free(p);
         const shown_model_path: []const u8 = if (abs_model_path) |p| p else raw_model_path;
-        if (formatStartupStatusAlloc(
-            gpa,
-            puppet.version,
-            url,
-            rt.active_model_kind,
-            shown_model_path,
-            app.settings.window.width,
-            app.settings.window.height,
-        )) |banner| {
+
+        const raw_cubism_path = rt.cubismLoadedPath();
+        const abs_cubism_path: ?[:0]u8 = if (raw_cubism_path.len > 0)
+            std.Io.Dir.cwd().realPathFileAlloc(io, raw_cubism_path, gpa) catch null
+        else
+            null;
+        defer if (abs_cubism_path) |p| gpa.free(p);
+        const shown_cubism_path: []const u8 = if (abs_cubism_path) |p| p else raw_cubism_path;
+
+        const c_diag = &rt.live2d_avatar.cubism_diagnostics;
+        const drawable_count = if (rt.live2d_avatar.cubism_model) |*cm| cm.drawableCount() else 0;
+        const expr_count = rt.live2d_avatar.expressions.definitions.items.len;
+
+        if (formatVerboseStartupStatusAlloc(gpa, .{
+            .version = puppet.version,
+            .config_path = primary_path,
+            .config_loaded_files = config_loaded_files_count,
+            .config_bootstrapped = !had_existing_primary,
+            .video_driver = app.videoDriverName(),
+            .window_width = app.settings.window.width,
+            .window_height = app.settings.window.height,
+            .window_pos_x = app.settings.window.pos_x,
+            .window_pos_y = app.settings.window.pos_y,
+            .window_borderless = app.settings.window.borderless,
+            .window_always_on_top = app.settings.window.always_on_top,
+            .window_click_through = app.settings.window.click_through,
+            .cubism_loaded = rt.live2d_avatar.cubism_lib != null,
+            .cubism_version = c_diag.version,
+            .cubism_path = shown_cubism_path,
+            .cubism_status = c_diag.status,
+            .cubism_probes = c_diag.attempted_count,
+            .cubism_missing_symbol = c_diag.missing_symbol,
+            .sdk_bootstrapped = rt.sdk_bootstrapped,
+            .requested_kind = initial_settings.model.kind,
+            .requested_path = initial_settings.model.modelPath(),
+            .active_kind = rt.active_model_kind,
+            .active_path = shown_model_path,
+            .load_outcome = load_outcome,
+            .texture_count = rt.live2d_avatar.textures.items.len,
+            .drawable_count = drawable_count,
+            .has_physics = rt.live2d_avatar.physics_rig != null,
+            .idle_motion_count = rt.live2d_avatar.idle_motions.items.len,
+            .expression_count = expr_count,
+            .active_fps = rt.settings.performance.active_fps,
+            .idle_fps = rt.settings.performance.idle_fps,
+            .idle_timeout_sec = rt.settings.performance.idle_timeout_sec,
+            .pause_when_occluded = rt.settings.performance.pause_when_occluded,
+            .acp_enabled = rt.settings.acp.enabled,
+            .acp_protocol = rt.settings.acp.protocol,
+            .acp_running = acp_runner.isRunning(),
+            .acp_command = rt.settings.acp.command(),
+            .webui_url = url,
+        })) |banner| {
             defer gpa.free(banner);
             printStdout(io, "{s}", .{banner}) catch {};
         } else |_| {}
-        if (config_server.port != rt.settings.web.port) {
+        if (rt.settings.web.port != 0 and config_server.port != rt.settings.web.port) {
             printStderr(
                 io,
                 "puppet web server bound to {s} (configured port {d} was already in use)\n",
@@ -385,6 +741,12 @@ fn runDesktop(
             const prev_slice = rt.settings.model.modelPath();
             const prev_len = @min(prev_slice.len, prev_path_buf.len);
             @memcpy(prev_path_buf[0..prev_len], prev_slice[0..prev_len]);
+
+            var prev_cubism_buf: [puppet.core.settings.path_capacity]u8 = undefined;
+            const prev_cubism_slice = rt.settings.model.cubismLibPath();
+            const prev_cubism_len = @min(prev_cubism_slice.len, prev_cubism_buf.len);
+            @memcpy(prev_cubism_buf[0..prev_cubism_len], prev_cubism_slice[0..prev_cubism_len]);
+
             const prev_kind = rt.settings.model.kind;
 
             rt.applySettings(next_settings);
@@ -394,9 +756,34 @@ fn runDesktop(
             acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
             const next_path = rt.settings.model.modelPath();
-            if (!std.mem.eql(u8, prev_path_buf[0..prev_len], next_path) or prev_kind != rt.settings.model.kind) {
-                load_outcome = loadConfiguredModel(io, environ_map, &rt);
+            const path_changed = !std.mem.eql(u8, prev_path_buf[0..prev_len], next_path);
+            const cubism_changed = !std.mem.eql(u8, prev_cubism_buf[0..prev_cubism_len], rt.settings.model.cubismLibPath());
+            const kind_changed = prev_kind != rt.settings.model.kind;
+            const requested_unloaded = if (next_path.len > 0)
+                !std.mem.eql(u8, rt.activeModelPath(), next_path) or !rt.hasRenderableScene()
+            else
+                rt.settings.model.kind == .live2d and !rt.hasRenderableScene();
+
+            if (path_changed or kind_changed or cubism_changed or (actions.reload_model and requested_unloaded)) {
+                load_outcome = loadConfiguredModel(io, environ_map, &rt) catch |err| {
+                    emitFatalModelError(
+                        gpa,
+                        io,
+                        "reload",
+                        rt.settings.model.kind,
+                        next_path,
+                        @errorName(err),
+                        primary_path,
+                        &rt,
+                    );
+                    return error.FatalReported;
+                };
                 app.settings = rt.settings;
+                printStdout(
+                    io,
+                    "Model switched: outcome={s}, kind={s}, active={s}\n",
+                    .{ @tagName(load_outcome), kindLabel(rt.active_model_kind), rt.activeModelPath() },
+                ) catch {};
             }
             app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
@@ -412,13 +799,24 @@ fn runDesktop(
         }
         if (actions.preview_emotion) |emo| {
             rt.setPreviewEmotion(emo);
-            app.preview_emotion = null;
             app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
         }
 
         rt.setHeadHover(app.hovering_head);
-        const snap = try rt.step(dt, now_ticks, app.cursor_gaze);
+        const snap = rt.step(dt, now_ticks, app.cursor_gaze) catch |err| {
+            emitFatalModelError(
+                gpa,
+                io,
+                "render",
+                rt.active_model_kind,
+                rt.activeModelPath(),
+                @errorName(err),
+                primary_path,
+                &rt,
+            );
+            return error.FatalReported;
+        };
         const headpat_active = rt.isHeadpatActive();
         if (headpat_active != prev_headpat_active) {
             prev_headpat_active = headpat_active;
@@ -439,7 +837,11 @@ fn runDesktop(
             .activity = snap.activity,
             .model_kind = rt.active_model_kind,
             .model_path = rt.activeModelPath(),
+            .requested_model_path = rt.settings.model.modelPath(),
             .load_outcome = @tagName(load_outcome),
+            .last_load_error = rt.last_load_error orelse "",
+            .cubism_loaded = rt.live2d_avatar.cubism_lib != null,
+            .cubism_lib_path = rt.cubismLoadedPath(),
             .window_width = app.settings.window.width,
             .window_height = app.settings.window.height,
             .acp_running = acp_runner.isRunning(),
@@ -448,10 +850,63 @@ fn runDesktop(
         });
 
         if (rt.active_model_kind == .live2d and rt.live2d_avatar.hasCpuTexturePixels()) {
-            try app.uploadLive2dTexturesAndRelease(&rt.live2d_avatar);
+            app.uploadLive2dTexturesAndRelease(&rt.live2d_avatar) catch |err| {
+                emitFatalModelError(
+                    gpa,
+                    io,
+                    "texture-upload",
+                    .live2d,
+                    rt.activeModelPath(),
+                    @errorName(err),
+                    primary_path,
+                    &rt,
+                );
+                return error.FatalReported;
+            };
         }
-        const vrm_mesh = buildVrmMeshSlice(gpa, &rt, app.settings.window, &vrm_verts, &vrm_indices);
-        const keep_running = try app.step(snap.pose, snap.emotion, rt.live2dScene(), vrm_mesh);
+        const l2d_scene = rt.live2dScene();
+        if (rt.active_model_kind == .live2d and l2d_scene == null) {
+            emitFatalModelError(
+                gpa,
+                io,
+                "render",
+                .live2d,
+                rt.activeModelPath(),
+                "NoRenderableLive2dScene",
+                primary_path,
+                &rt,
+            );
+            return error.FatalReported;
+        }
+        if (l2d_scene == null and app.live2d_textures.items.len > 0) {
+            app.clearLive2dTextures();
+        }
+        const vrm_mesh = buildVrmMeshSlice(gpa, &rt, app.settings.window, &vrm_verts, &vrm_indices) catch |err| {
+            emitFatalModelError(
+                gpa,
+                io,
+                "render",
+                .vrm,
+                rt.activeModelPath(),
+                @errorName(err),
+                primary_path,
+                &rt,
+            );
+            return error.FatalReported;
+        };
+        const keep_running = app.step(l2d_scene, vrm_mesh) catch |err| {
+            emitFatalModelError(
+                gpa,
+                io,
+                "render",
+                rt.active_model_kind,
+                rt.activeModelPath(),
+                @errorName(err),
+                primary_path,
+                &rt,
+            );
+            return error.FatalReported;
+        };
         if (rt.active_model_kind == .live2d and
             trimmed_after_render_gen != rt.live2d_avatar.texture_generation and
             app.hasUploadedTextures(rt.live2d_avatar.texture_generation))
@@ -514,10 +969,43 @@ test "formatStartupStatusAlloc formats banner, version, model line, window size,
             try std.testing.expect(std.mem.indexOf(u8, banner, "@Somme4096") == null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_version) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_kind) != null);
-            try std.testing.expect(std.mem.indexOf(u8, banner, if (use_empty_path) "procedural fallback" else model_path) != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "Display: driver=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "CubismCore: ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "Model requested: ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "Model status: outcome=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "Pacer: active=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "ACP: enabled=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, if (use_empty_path) "(built-in default Hiyori)" else model_path) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_size) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_webui) != null);
             try std.testing.expect(std.mem.endsWith(u8, banner, "\n"));
+
+            const l2d_err = try formatModelLoadErrorAlloc(gpa, .{
+                .phase = if (smith.value(bool)) "startup" else "reload",
+                .requested_kind = .live2d,
+                .requested_path = "/tmp/missing/Mayoi.model3.json",
+                .error_name = "CubismCoreLibraryNotFound",
+                .config_path = "/tmp/puppet/config.toml",
+                .cubism_loaded = false,
+                .cubism_probes = 7,
+                .sdk_bootstrapped = false,
+            });
+            defer gpa.free(l2d_err);
+            try std.testing.expect(std.mem.indexOf(u8, l2d_err, "puppet avatar error (") != null);
+            try std.testing.expect(std.mem.indexOf(u8, l2d_err, "failed to load Live2D model /tmp/missing/Mayoi.model3.json: CubismCoreLibraryNotFound") != null);
+            try std.testing.expect(std.mem.indexOf(u8, l2d_err, "CubismCore: unavailable (status=library_not_found, probes=7, bootstrapped=false)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, l2d_err, "Config: /tmp/puppet/config.toml") != null);
+
+            const vrm_err = try formatModelLoadErrorAlloc(gpa, .{
+                .phase = "reload",
+                .requested_kind = .vrm,
+                .requested_path = "/tmp/broken/Avatar.vrm",
+                .error_name = "EmptyVrmMesh",
+                .config_path = "/tmp/puppet/config.toml",
+            });
+            defer gpa.free(vrm_err);
+            try std.testing.expect(std.mem.indexOf(u8, vrm_err, "failed to load VRM model /tmp/broken/Avatar.vrm: EmptyVrmMesh") != null);
+            try std.testing.expect(std.mem.indexOf(u8, vrm_err, "VRM or GLB") != null);
         }
     }.property, .{});
 }
