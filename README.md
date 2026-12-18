@@ -17,7 +17,7 @@ This application is essentially a zig port of [Project Airi](https://github.com/
 - `Live2D` and `VRM` avatar rendering with spring physics, auto-blinking, eye tracking, idle breathing, and lip-sync.
 - Headpat support ❤️
 - `ACP` v1 and v2 session integration for avatar expressions, speech cadence, body motion.
-- `WebUI` for hot-reloaded `Live2D` and `VRM` avatar uploads and `~/.config/puppet/config.toml` configuration edits (also editable manually).
+- `WebUI` for hot-reloaded `Live2D` and `VRM` avatar uploads and `~/.config/puppet/config.toml` file.
 
 ## Installation
 
@@ -40,6 +40,8 @@ zig build -Doptimize=ReleaseSafe
 
 ## Usage
 
+With no arguments, run `puppet`.
+
 ```console
 
 $ puppet
@@ -55,8 +57,6 @@ Starting puppet v0.20.52...
 Using Live2D model at /var/home/somme/src/puppet/assets/live2d/Hiyori/Hiyori.model3.json
 Window size 340x450
 WebUI launched at http://127.0.0.1:4173
-
-$ nano ~/.config/puppet/config.toml # Optional settings file editing
 ```
 
 ## Development
