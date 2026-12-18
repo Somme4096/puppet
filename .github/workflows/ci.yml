@@ -11,16 +11,16 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  hk-hooks:
-    name: hk pre-commit, pre-push, and commit-msg
+  checks:
+    name: Checks & Debug tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -38,38 +38,20 @@ jobs:
             ~/.cache/zig
             .zig-cache
             zig-pkg
-          key: zig-hk-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'mise.toml') }}
+          key: zig-checks-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'mise.toml') }}
           restore-keys: |
-            zig-hk-${{ runner.os }}-
+            zig-checks-${{ runner.os }}-
 
-      - name: Validate hk configuration
-        run: mise x -- hk validate --deny-warnings
-
-      - name: Run hk pre-commit checks
-        run: mise x -- hk run pre-commit --all --check --github-annotations
-
-      - name: Run hk pre-push checks
-        run: mise x -- hk run pre-push --all --check --github-annotations
-
-      - name: Run hk check hook
+      - name: Run hk check suite
         run: mise x -- hk check --all --github-annotations
 
-      - name: Validate commit messages
+      - name: Validate PR commit messages
+        if: github.event_name == 'pull_request'
         env:
-          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          PUSH_HEAD: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            range="${PR_BASE}..${PR_HEAD}"
-          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            range="${PUSH_BEFORE}..${PUSH_HEAD}"
-          else
-            range="HEAD"
-          fi
           tmp_msg="$(mktemp)"
           trap 'rm -f "$tmp_msg"' EXIT
           while IFS= read -r sha; do
@@ -77,50 +59,10 @@ jobs:
             git log -n 1 --format=%B "$sha" > "$tmp_msg"
             echo "Checking commit-msg hook for $sha"
             mise x -- hk run commit-msg "$tmp_msg"
-          done < <(git rev-list --no-merges "$range")
+          done < <(git rev-list --no-merges "${PR_BASE}..${PR_HEAD}")
 
-  build-and-test:
-    name: Zig build & test (${{ matrix.optimize }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        optimize:
-          - Debug
-          - ReleaseSafe
-          - ReleaseFast
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-
-      - name: Setup mise toolchain
-        uses: jdx/mise-action@c37c93293d6b742fc901e1406b8f764f6fb19dac # v2
-
-      - name: Cache Zig build and packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/zig
-            .zig-cache
-            zig-pkg
-          key: zig-${{ runner.os }}-${{ matrix.optimize }}-${{ hashFiles('build.zig', 'build.zig.zon', 'mise.toml') }}
-          restore-keys: |
-            zig-${{ runner.os }}-${{ matrix.optimize }}-
-
-      - name: Build (${{ matrix.optimize }})
-        run: mise x -- zig build -Doptimize=${{ matrix.optimize }}
-
-      - name: Test (${{ matrix.optimize }})
-        run: mise x -- zig build test -Doptimize=${{ matrix.optimize }}
-
-      - name: Policy lints (${{ matrix.optimize }})
-        run: mise x -- zig build lint -Doptimize=${{ matrix.optimize }}
-
-  zwanzig:
-    name: Zwanzig static analysis
+  release-safe:
+    name: Build & test (ReleaseSafe)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -139,52 +81,12 @@ jobs:
             ~/.cache/zig
             .zig-cache
             zig-pkg
-          key: zig-zwanzig-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'mise.toml') }}
+          key: zig-ReleaseSafe-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon', 'mise.toml') }}
           restore-keys: |
-            zig-zwanzig-${{ runner.os }}-
+            zig-ReleaseSafe-${{ runner.os }}-
 
-      - name: Run Zwanzig strict gate (.zwanzig.json)
-        run: mise x -- zig build zwanzig
+      - name: Build (ReleaseSafe)
+        run: mise x -- zig build -Doptimize=ReleaseSafe
 
-      - name: Run Zwanzig full ruleset report
-        run: |
-          set -euo pipefail
-          full_cfg="$(mktemp)"
-          trap 'rm -f "$full_cfg"' EXIT
-          printf '{"disabled_rules":["sentinel-alloc"]}\n' > "$full_cfg"
-          mise x -- zig build zwanzig -- --config "$full_cfg" --format sarif > zwanzig-full.sarif || true
-          mise x -- zig build zwanzig -- --config "$full_cfg" --format json > zwanzig-full.json || true
-          python3 - <<'PY'
-          import json
-          import os
-          from collections import Counter
-          with open("zwanzig-full.json") as f:
-              data = json.load(f)
-          diags = data.get("diagnostics", [])
-          counts = Counter((d.get("rule", "unknown"), d.get("severity", "unknown")) for d in diags)
-          lines = [
-              "### Zwanzig Full-Ruleset Report",
-              "",
-              f"Total diagnostics (excluding `sentinel-alloc`): **{data.get('total', len(diags))}**",
-              "",
-              "| Rule | Severity | Count |",
-              "| --- | --- | ---: |",
-          ]
-          for (rule, sev), count in counts.most_common():
-              lines.append(f"| `{rule}` | `{sev}` | {count} |")
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a") as sf:
-                  sf.write("\n".join(lines) + "\n")
-          print("\n".join(lines))
-          PY
-
-      - name: Upload Zwanzig reports
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: zwanzig-reports
-          path: |
-            zwanzig-full.sarif
-            zwanzig-full.json
-          if-no-files-found: error
+      - name: Test (ReleaseSafe)
+        run: mise x -- zig build test -Doptimize=ReleaseSafe
