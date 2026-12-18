@@ -1,7 +1,8 @@
 const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
-const DynLib = @import("../core/mod.zig").dynlib.DynLib;
+const core_dynlib = @import("../core/mod.zig").dynlib;
+const DynLib = core_dynlib.DynLib;
 
 pub const SDL_InitFlags = u32;
 pub const SDL_WindowFlags = u64;
@@ -460,17 +461,23 @@ pub const GpuSymbols = struct {
     SDL_GetGPUDeviceDriver: ?*const fn (device: *SDL_GPUDevice) callconv(.c) ?[*:0]const u8 = null,
 };
 
-pub const default_candidates = [_][]const u8{
-    "libSDL3.so.0",
-    "/home/linuxbrew/.linuxbrew/lib/libSDL3.so.0",
-    "libSDL3.so",
-    "libSDL3.dylib",
-    "SDL3.dll",
-};
+pub const default_candidates = core_dynlib.sharedLibraryCandidates(
+    builtin.os.tag,
+    builtin.abi,
+    "SDL3",
+    "0",
+);
 
 pub const OpenError = error{
     LibraryNotFound,
     MissingSymbol,
+};
+
+pub const OpenOptions = struct {
+    custom_path: ?[]const u8 = null,
+    gpa: ?std.mem.Allocator = null,
+    io: ?std.Io = null,
+    environ_map: ?*const std.process.Environ.Map = null,
 };
 
 pub const Library = struct {
@@ -479,52 +486,33 @@ pub const Library = struct {
     gpu: GpuSymbols,
 
     pub fn open() OpenError!Library {
-        return openWithEnviron(null);
+        return openOptions(.{});
     }
 
     pub fn openWithEnviron(environ_map: ?*const std.process.Environ.Map) OpenError!Library {
-        if (environ_map) |env| {
-            if (env.get("PUPPET_SDL3_PATH")) |env_path| {
-                if (env_path.len > 0) {
-                    if (tryOpenPath(env_path)) |lib| {
-                        return lib;
-                    } else |err| switch (err) {
-                        error.MissingSymbol => return error.MissingSymbol,
-                        error.LibraryNotFound => {},
-                    }
-                }
-            }
-        } else if (comptime builtin.link_libc) {
-            if (std.c.getenv("PUPPET_SDL3_PATH")) |raw_env| {
-                const env_path = std.mem.span(raw_env);
-                if (env_path.len > 0) {
-                    if (tryOpenPath(env_path)) |lib| {
-                        return lib;
-                    } else |err| switch (err) {
-                        error.MissingSymbol => return error.MissingSymbol,
-                        error.LibraryNotFound => {},
-                    }
-                }
-            }
-        }
-        return openWithPath(null);
+        return openOptions(.{ .environ_map = environ_map });
     }
 
     pub fn openWithPath(custom_path: ?[]const u8) OpenError!Library {
-        if (custom_path) |path| {
-            if (path.len > 0) {
-                return tryOpenPath(path);
-            }
-        }
-        for (default_candidates) |candidate| {
-            if (tryOpenPath(candidate)) |lib| {
-                return lib;
-            } else |err| switch (err) {
-                error.MissingSymbol => return error.MissingSymbol,
-                error.LibraryNotFound => {},
-            }
-        }
-        return error.LibraryNotFound;
+        return openOptions(.{ .custom_path = custom_path });
+    }
+
+    pub fn openOptions(options: OpenOptions) OpenError!Library {
+        return core_dynlib.loadSystemLibrary(
+            Library,
+            OpenError,
+            default_candidates,
+            .{
+                .explicit_path = options.custom_path,
+                .env_override_var = "PUPPET_SDL3_PATH",
+                .pkg_config_name = "sdl3",
+                .brew_formula = "sdl3",
+                .gpa = options.gpa,
+                .io = options.io,
+                .environ_map = options.environ_map,
+            },
+            tryOpenPath,
+        );
     }
 
     pub fn close(self: *Library) void {
@@ -600,7 +588,19 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
             try std.testing.expectEqual(@as(usize, 8), @offsetOf(SDL_Vertex, "color"));
             try std.testing.expectEqual(@as(usize, 24), @offsetOf(SDL_Vertex, "tex_coord"));
 
-            if (Library.open()) |opened| {
+            try std.testing.expect(default_candidates.len >= 1);
+            for (default_candidates) |cand| {
+                try std.testing.expect(!std.fs.path.isAbsolute(cand));
+            }
+            try std.testing.expectError(
+                error.LibraryNotFound,
+                Library.openWithPath("puppet_nonexistent_sdl3_library"),
+            );
+
+            if (Library.openOptions(.{
+                .gpa = std.testing.allocator,
+                .io = std.testing.io,
+            })) |opened| {
                 var lib = opened;
                 defer lib.close();
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_Init) != 0);

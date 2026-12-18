@@ -237,6 +237,8 @@ fn runDesktop(
     var app = try puppet.desktop.sdl3_app.DesktopApp.init(gpa, app_init_settings, .{
         .auto_size_window = !had_existing_primary or isDefaultWindowDimensions(initial_settings.window),
         .sdl_path = if (sdl_path_slice.len > 0) sdl_path_slice else null,
+        .io = io,
+        .environ_map = environ_map,
     });
     defer app.deinit();
 

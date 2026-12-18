@@ -35,6 +35,8 @@ pub const RunnerConfig = struct {
     auto_size_window: bool = true,
     start_hidden: bool = false,
     sdl_path: ?[]const u8 = null,
+    io: ?std.Io = null,
+    environ_map: ?*const std.process.Environ.Map = null,
     window_title: [:0]const u8 = "Puppet",
 };
 
@@ -952,7 +954,12 @@ pub const DesktopApp = struct {
         var settings = initial_settings;
         settings.sanitize();
 
-        var lib = try abi.Library.openWithPath(config.sdl_path);
+        var lib = try abi.Library.openOptions(.{
+            .custom_path = config.sdl_path,
+            .gpa = gpa,
+            .io = config.io,
+            .environ_map = config.environ_map,
+        });
         errdefer lib.close();
 
         const existing_hint: ?[]const u8 = if (lib.syms.SDL_GetHint(abi.SDL_HINT_VIDEO_DRIVER)) |h|
