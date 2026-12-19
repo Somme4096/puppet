@@ -27,7 +27,7 @@ mise use -g github:Somme4096/puppet
 
 # or
 
-# Install prebuilt binary (Linux x86_64/aarch64, macOS arm64/x86_64, or Windows x86_64)
+# Install prebuilt binary (Linux x86_64/aarch64, macOS arm64/x86_64)
 curl -fsSL https://github.com/Somme4096/puppet/releases/latest/download/puppet-linux-x86_64.tar.gz \
   | tar -xz -C ~/.local/bin puppet
 
@@ -38,9 +38,17 @@ zig build fetch-live2d
 zig build -Doptimize=ReleaseSafe
 ```
 
+On Windows, download `.zip` with `windows` in its name from [Releases](https://github.com/Somme4096/puppet/releases) and run following command in Powershell:
+
+```powershell
+winget install -e --id RobedPixel.SDL3
+```
+
+To install required SDL3 library. After the command is complete, unzip the downloaded `-windows` archive and run the `.exe` inside the unzipped folder.
+
 ## Usage
 
-With no arguments, run `puppet`.
+With no arguments, run `puppet`. To run on Windows, double-click `.exe` file obtained from [Releases](https://github.com/Somme4096/puppet/releases.
 
 ```console
 
@@ -76,7 +84,6 @@ zig build zwanzig
 strict check --repo . --deny-warnings README.md
 hk check --all
 ```
-
 
 ## License
 
