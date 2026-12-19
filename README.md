@@ -48,8 +48,6 @@ To install required SDL3 library. After the command is complete, unzip the downl
 
 ## Usage
 
-To run on MacOS and Linux, run `puppet`. To run on Windows, double-click `.exe` file obtained from [Releases](https://github.com/Somme4096/puppet/releases.
-
 ```console
 
 $ puppet
@@ -72,6 +70,8 @@ Pacer: active=60fps, idle=20fps, idle_timeout=3.0s, pause_occluded=true
 ACP: enabled=true, protocol=auto, running=false, command=(none)
 WebUI launched at http://127.0.0.1:4173
 ```
+
+To run on Windows, double-click the `.exe` file you obtained from [Releases](https://github.com/Somme4096/puppet/releases).
 
 ## Development
 
