@@ -48,7 +48,7 @@ To install required SDL3 library. After the command is complete, unzip the downl
 
 ## Usage
 
-With no arguments, run `puppet`. To run on Windows, double-click `.exe` file obtained from [Releases](https://github.com/Somme4096/puppet/releases.
+To run on MacOS and Linux, run `puppet`. To run on Windows, double-click `.exe` file obtained from [Releases](https://github.com/Somme4096/puppet/releases.
 
 ```console
 
