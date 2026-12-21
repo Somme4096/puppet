@@ -4,6 +4,7 @@ const prop = @import("prop");
 const core = @import("../core/mod.zig");
 const live2d = @import("../live2d/mod.zig");
 const abi = @import("sdl3_abi.zig");
+const click_through_mod = @import("click_through.zig");
 const frame_pacer = @import("frame_pacer.zig");
 
 pub const AvatarPointerEvent = struct {
@@ -702,6 +703,7 @@ pub const DesktopApp = struct {
     last_applied_pos_x: i32 = 0,
     last_applied_pos_y: i32 = 0,
     last_applied_click_through: bool = false,
+    click_through_ctrl: click_through_mod.Controller = .{},
     cursor_gaze: core.avatar.GazeTarget = .{},
     hovering_head: bool = false,
     pointer_events: std.ArrayList(AvatarPointerEvent) = .empty,
@@ -822,6 +824,13 @@ pub const DesktopApp = struct {
                 frame_pacer.Config.fromSettings(settings.performance),
                 now_ms,
             ),
+            .hit_state = .{
+                .width = @floatFromInt(settings.window.width),
+                .height = @floatFromInt(settings.window.height),
+                .click_through = settings.window.click_through,
+                .alpha_threshold = settings.window.alpha_threshold,
+                .borderless = settings.window.borderless,
+            },
             .avatar_window = win,
             .avatar_renderer = renderer,
             .avatar_window_id = lib.syms.SDL_GetWindowID(win),
@@ -848,7 +857,7 @@ pub const DesktopApp = struct {
         }
         _ = app.lib.syms.SDL_SetWindowHitTest(win, hitTestCallback, &app.hit_state);
         if (settings.window.click_through) {
-            app.applyClickThroughShape(true);
+            app.applyClickThrough(true);
         }
         if (config.enable_gpu_probe) {
             app.gpu_probe = probeGpu(&app.lib);
@@ -856,16 +865,18 @@ pub const DesktopApp = struct {
         return app;
     }
 
-    fn applyClickThroughShape(self: *DesktopApp, click_through: bool) void {
-        if (click_through) {
-            if (self.lib.syms.SDL_CreateSurface(1, 1, abi.SDL_PIXELFORMAT_RGBA32)) |surf| {
-                defer self.lib.syms.SDL_DestroySurface(surf);
-                _ = self.lib.syms.SDL_ClearSurface(surf, 0.0, 0.0, 0.0, 0.0);
-                _ = self.lib.syms.SDL_SetWindowShape(self.avatar_window, surf);
-            }
-        } else {
-            _ = self.lib.syms.SDL_SetWindowShape(self.avatar_window, null);
+    fn applyClickThrough(self: *DesktopApp, click_through: bool) void {
+        self.hit_state.click_through = click_through;
+        if (!self.is_wayland) {
+            _ = self.lib.syms.SDL_SetWindowFocusable(self.avatar_window, !click_through);
         }
+        _ = self.click_through_ctrl.apply(
+            &self.lib,
+            self.avatar_window,
+            self.videoDriverName(),
+            click_through,
+            self.settings.window.opacity,
+        );
         self.last_applied_click_through = click_through;
     }
 
@@ -875,6 +886,7 @@ pub const DesktopApp = struct {
     }
 
     pub fn deinit(self: *DesktopApp) void {
+        self.click_through_ctrl.deinit();
         self.destroyOffscreenTargets();
         self.clearLive2dTextures();
         self.live2d_textures.deinit(self.gpa);
@@ -1139,6 +1151,9 @@ pub const DesktopApp = struct {
             abi.SDL_EVENT_WINDOW_RESTORED, abi.SDL_EVENT_WINDOW_SHOWN, abi.SDL_EVENT_WINDOW_EXPOSED => {
                 if (ev.window.windowID == self.avatar_window_id) {
                     self.pacer.setWindowState(false, false, self.pacer.fullscreen_app_active);
+                    if (self.is_wayland and self.settings.window.click_through and ev.type != abi.SDL_EVENT_WINDOW_EXPOSED) {
+                        self.applyClickThrough(true);
+                    }
                     self.force_render = true;
                 }
                 self.pacer.markActivity(now_ms);
@@ -1497,11 +1512,17 @@ pub const DesktopApp = struct {
     pub fn applySettingsSync(self: *DesktopApp) void {
         self.settings.sanitize();
         self.pacer.updateConfig(frame_pacer.Config.fromSettings(self.settings.performance));
+        self.hit_state.click_through = self.settings.window.click_through;
+        self.hit_state.borderless = self.settings.window.borderless;
+        self.hit_state.alpha_threshold = self.settings.window.alpha_threshold;
         _ = self.lib.syms.SDL_SetWindowAlwaysOnTop(self.avatar_window, self.settings.window.always_on_top);
         _ = self.lib.syms.SDL_SetWindowBordered(self.avatar_window, !self.settings.window.borderless);
         _ = self.lib.syms.SDL_SetWindowOpacity(self.avatar_window, self.settings.window.opacity);
-        if (self.settings.window.click_through != self.last_applied_click_through) {
-            self.applyClickThroughShape(self.settings.window.click_through);
+        const need_win32_refresh = builtin.os.tag == .windows and
+            self.settings.window.click_through and
+            self.lib.opt.SDL_SetWindowMousePassthrough == null;
+        if (self.settings.window.click_through != self.last_applied_click_through or need_win32_refresh) {
+            self.applyClickThrough(self.settings.window.click_through);
         }
         if (self.settings.window.pos_x != self.last_applied_pos_x or
             self.settings.window.pos_y != self.last_applied_pos_y)
@@ -1760,11 +1781,12 @@ test "preferredVideoDriverHint and CursorTracker track outside window borders on
     }.property, .{});
 }
 
-test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and syncs click-through shape" {
+test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and toggles click-through without clipping shape" {
     try prop.check({}, struct {
         fn property(_: void, smith: *std.testing.Smith) !void {
             const mx = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 10, 400)));
             const my = @as(f32, @floatFromInt(smith.valueRangeAtMost(u16, 10, 550)));
+            const start_click_through = smith.value(bool);
             if (abi.Library.open()) |opened| {
                 var lib = opened;
                 defer lib.close();
@@ -1774,6 +1796,7 @@ test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and s
                 var cfg = core.settings.AppSettings.default();
                 cfg.window.width = 450;
                 cfg.window.height = 600;
+                cfg.window.click_through = start_click_through;
                 var app = try DesktopApp.init(std.testing.allocator, cfg, .{
                     .enable_gpu_probe = false,
                     .auto_size_window = false,
@@ -1781,6 +1804,10 @@ test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and s
                 defer app.deinit();
 
                 try std.testing.expect(!app.is_wayland);
+                try std.testing.expectEqual(start_click_through, app.last_applied_click_through);
+                try std.testing.expectEqual(start_click_through, app.hit_state.click_through);
+                const init_props = app.lib.syms.SDL_GetWindowProperties(app.avatar_window);
+                try std.testing.expect(app.lib.syms.SDL_GetPointerProperty(init_props, "SDL.window.shape", null) == null);
 
                 var motion_ev: abi.SDL_Event = std.mem.zeroes(abi.SDL_Event);
                 motion_ev.motion = .{
@@ -1837,9 +1864,13 @@ test "DesktopApp preserves cursor gaze across SDL_EVENT_WINDOW_MOUSE_LEAVE and s
                 app.settings.window.click_through = true;
                 app.applySettingsSync();
                 try std.testing.expect(app.last_applied_click_through);
+                try std.testing.expect(app.hit_state.click_through);
+                const props = app.lib.syms.SDL_GetWindowProperties(app.avatar_window);
+                try std.testing.expect(app.lib.syms.SDL_GetPointerProperty(props, "SDL.window.shape", null) == null);
                 app.settings.window.click_through = false;
                 app.applySettingsSync();
                 try std.testing.expect(!app.last_applied_click_through);
+                try std.testing.expect(!app.hit_state.click_through);
 
                 try std.testing.expectError(error.NoRenderableAvatarScene, app.step(null, null));
                 app.requestImmediateRender();

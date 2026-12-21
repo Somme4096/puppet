@@ -145,6 +145,13 @@ pub const SDL_RENDERER_VSYNC_ADAPTIVE: c_int = -1;
 
 pub const SDL_HINT_VIDEO_DRIVER: [:0]const u8 = "SDL_VIDEO_DRIVER";
 
+pub const SDL_PROP_WINDOW_WIN32_HWND_POINTER: [:0]const u8 = "SDL.window.win32.hwnd";
+pub const SDL_PROP_WINDOW_COCOA_WINDOW_POINTER: [:0]const u8 = "SDL.window.cocoa.window";
+pub const SDL_PROP_WINDOW_X11_DISPLAY_POINTER: [:0]const u8 = "SDL.window.x11.display";
+pub const SDL_PROP_WINDOW_X11_WINDOW_NUMBER: [:0]const u8 = "SDL.window.x11.window";
+pub const SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER: [:0]const u8 = "SDL.window.wayland.display";
+pub const SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER: [:0]const u8 = "SDL.window.wayland.surface";
+
 pub const SDL_Window = opaque {};
 pub const SDL_Renderer = opaque {};
 pub const SDL_Texture = opaque {};
@@ -398,6 +405,10 @@ pub const Symbols = struct {
     SDL_SetWindowBordered: *const fn (window: *SDL_Window, bordered: bool) callconv(.c) bool,
     SDL_SetWindowAlwaysOnTop: *const fn (window: *SDL_Window, on_top: bool) callconv(.c) bool,
     SDL_SetWindowOpacity: *const fn (window: *SDL_Window, opacity: f32) callconv(.c) bool,
+    SDL_SetWindowFocusable: *const fn (window: *SDL_Window, focusable: bool) callconv(.c) bool,
+    SDL_GetWindowProperties: *const fn (window: *SDL_Window) callconv(.c) SDL_PropertiesID,
+    SDL_GetPointerProperty: *const fn (props: SDL_PropertiesID, name: [*:0]const u8, default_value: ?*anyopaque) callconv(.c) ?*anyopaque,
+    SDL_GetNumberProperty: *const fn (props: SDL_PropertiesID, name: [*:0]const u8, default_value: i64) callconv(.c) i64,
     SDL_ShowWindow: *const fn (window: *SDL_Window) callconv(.c) bool,
     SDL_HideWindow: *const fn (window: *SDL_Window) callconv(.c) bool,
     SDL_RaiseWindow: *const fn (window: *SDL_Window) callconv(.c) bool,
@@ -454,6 +465,10 @@ pub const Symbols = struct {
     SDL_CaptureMouse: *const fn (enabled: bool) callconv(.c) bool,
 };
 
+pub const OptionalSymbols = struct {
+    SDL_SetWindowMousePassthrough: ?*const fn (window: *SDL_Window, passthrough: bool) callconv(.c) bool = null,
+};
+
 pub const GpuSymbols = struct {
     SDL_GPUSupportsShaderFormats: ?*const fn (format_flags: SDL_GPUShaderFormat, name: ?[*:0]const u8) callconv(.c) bool = null,
     SDL_CreateGPUDevice: ?*const fn (format_flags: SDL_GPUShaderFormat, debug_mode: bool, name: ?[*:0]const u8) callconv(.c) ?*SDL_GPUDevice = null,
@@ -483,6 +498,7 @@ pub const OpenOptions = struct {
 pub const Library = struct {
     dyn: DynLib,
     syms: Symbols,
+    opt: OptionalSymbols,
     gpu: GpuSymbols,
 
     pub fn open() OpenError!Library {
@@ -530,6 +546,12 @@ fn tryOpenPath(path: []const u8) OpenError!Library {
         @field(syms, field_name) = dyn.lookup(field_type, field_name) orelse return error.MissingSymbol;
     }
 
+    var opt: OptionalSymbols = .{};
+    opt.SDL_SetWindowMousePassthrough = dyn.lookup(
+        *const fn (*SDL_Window, bool) callconv(.c) bool,
+        "SDL_SetWindowMousePassthrough",
+    );
+
     var gpu: GpuSymbols = .{};
     gpu.SDL_GPUSupportsShaderFormats = dyn.lookup(
         *const fn (SDL_GPUShaderFormat, ?[*:0]const u8) callconv(.c) bool,
@@ -551,6 +573,7 @@ fn tryOpenPath(path: []const u8) OpenError!Library {
     return .{
         .dyn = dyn,
         .syms = syms,
+        .opt = opt,
         .gpu = gpu,
     };
 }
@@ -623,6 +646,10 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_GetHint) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_ResetHint) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowHitTest) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowFocusable) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetWindowProperties) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetPointerProperty) != 0);
+                try std.testing.expect(@intFromPtr(lib.syms.SDL_GetNumberProperty) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_SetWindowShape) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateSurface) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_DestroySurface) != 0);

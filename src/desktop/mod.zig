@@ -2,9 +2,14 @@ const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
 
+pub const click_through = @import("click_through.zig");
 pub const frame_pacer = @import("frame_pacer.zig");
 pub const sdl3_abi = @import("sdl3_abi.zig");
 pub const sdl3_app = @import("sdl3_app.zig");
+
+comptime {
+    _ = click_through;
+}
 
 test "desktop tight viewport and pass-through hit testing uphold invariants" {
     try prop.check({}, struct {
