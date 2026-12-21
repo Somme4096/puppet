@@ -81,6 +81,8 @@ pub const ConfigServer = struct {
     static_dir: ?[]u8,
     stop_requested: std.atomic.Value(bool) = .init(false),
     active_workers: std.atomic.Value(u32) = .init(0),
+    streams_mutex: std.Io.Mutex = .init,
+    active_streams: [max_concurrent_workers + 1]?std.Io.net.Stream = @splat(null),
     thread: ?std.Thread = null,
 
     pub fn start(
@@ -144,12 +146,42 @@ pub const ConfigServer = struct {
                 } else |_| {}
             } else |_| {}
         }
+        self.shutdownActiveStreams();
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
         while (self.active_workers.load(.seq_cst) > 0) {
             std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch break;
+        }
+    }
+
+    fn registerActiveStream(self: *ConfigServer, stream: std.Io.net.Stream) ?usize {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        if (self.stop_requested.load(.seq_cst)) return null;
+        for (&self.active_streams, 0..) |*slot, i| {
+            if (slot.* == null) {
+                slot.* = stream;
+                return i;
+            }
+        }
+        return null;
+    }
+
+    fn unregisterActiveStream(self: *ConfigServer, slot: usize) void {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        self.active_streams[slot] = null;
+    }
+
+    fn shutdownActiveStreams(self: *ConfigServer) void {
+        self.streams_mutex.lockUncancelable(self.io);
+        defer self.streams_mutex.unlock(self.io);
+        for (self.active_streams) |stream_opt| {
+            if (stream_opt) |s| {
+                s.shutdown(self.io, .both) catch {};
+            }
         }
     }
 
@@ -204,6 +236,9 @@ pub const ConfigServer = struct {
     }
 
     fn handleConnection(self: *ConfigServer, stream: *std.Io.net.Stream) void {
+        const slot = self.registerActiveStream(stream.*) orelse return;
+        defer self.unregisterActiveStream(slot);
+
         var r_buf: [8192]u8 = undefined;
         var w_buf: [8192]u8 = undefined;
         var net_reader = stream.reader(self.io, &r_buf);
@@ -1487,6 +1522,58 @@ test "ConfigServer serves embedded Vanilla ESM WebUI and avatar drawer upload/se
             defer del_vrm.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, del_vrm.status);
             try std.testing.expectEqual(core.avatar.AvatarModelType.live2d, store.getSettings(io).model.kind);
+        }
+    }.property, .{ .trials = 2 });
+}
+
+test "ConfigServer.stop shuts down idle keep-alive connections without hanging" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+
+            const dir_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+            defer gpa.free(dir_path);
+
+            var diag: core.toml.Diagnostic = .{};
+            var store = try ConfigStore.initFromDir(gpa, io, dir_path, true, null, &diag);
+            defer store.deinit();
+
+            const srv = try ConfigServer.start(gpa, io, &store, .{
+                .port = 0,
+                .fallback_ephemeral = true,
+            });
+            errdefer srv.deinit();
+
+            const conn_count = smith.valueRangeAtMost(u8, 1, 4);
+            var conns: [4]std.Io.net.Stream = undefined;
+            var opened: usize = 0;
+            defer {
+                for (conns[0..opened]) |s| {
+                    s.close(io);
+                }
+            }
+            const addr = try std.Io.net.IpAddress.parse("127.0.0.1", srv.port);
+            for (0..conn_count) |i| {
+                var stream = try addr.connect(io, .{ .mode = .stream });
+                conns[i] = stream;
+                opened += 1;
+                var wbuf: [256]u8 = undefined;
+                var rbuf: [1024]u8 = undefined;
+                var sw = stream.writer(io, &wbuf);
+                var sr = stream.reader(io, &rbuf);
+                try sw.interface.writeAll("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+                try sw.interface.flush();
+                const status_line = try sr.interface.takeDelimiterInclusive('\n');
+                try std.testing.expect(std.mem.indexOf(u8, status_line, "200") != null);
+            }
+
+            // Wait briefly so workers finish responding and block in receiveHead.
+            try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+
+            srv.deinit();
         }
     }.property, .{ .trials = 2 });
 }
