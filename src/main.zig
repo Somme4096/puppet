@@ -86,9 +86,11 @@ pub const StartupReport = struct {
     idle_timeout_sec: f32 = 3.0,
     pause_when_occluded: bool = true,
     acp_enabled: bool = true,
+    acp_transport: puppet.core.settings.AcpTransport = .stdio,
     acp_protocol: puppet.core.settings.AcpProtocolPreference = .auto,
     acp_running: bool = false,
     acp_command: []const u8 = "",
+    acp_url: []const u8 = "",
     webui_url: []const u8,
 };
 
@@ -180,11 +182,19 @@ pub fn formatVerboseStartupStatusAlloc(
         .{ report.active_fps, report.idle_fps, report.idle_timeout_sec, report.pause_when_occluded },
     );
 
-    const shown_cmd = if (report.acp_command.len > 0) report.acp_command else "(none)";
-    try w.print(
-        "ACP: enabled={any}, protocol={s}, running={any}, command={s}\n",
-        .{ report.acp_enabled, @tagName(report.acp_protocol), report.acp_running, shown_cmd },
-    );
+    if (report.acp_transport == .stdio) {
+        const shown_cmd = if (report.acp_command.len > 0) report.acp_command else "(none)";
+        try w.print(
+            "ACP: enabled={any}, transport={s}, protocol={s}, running={any}, command={s}\n",
+            .{ report.acp_enabled, @tagName(report.acp_transport), @tagName(report.acp_protocol), report.acp_running, shown_cmd },
+        );
+    } else {
+        const shown_url = if (report.acp_url.len > 0) report.acp_url else "(none)";
+        try w.print(
+            "ACP: enabled={any}, transport={s}, protocol={s}, running={any}, url={s}\n",
+            .{ report.acp_enabled, @tagName(report.acp_transport), @tagName(report.acp_protocol), report.acp_running, shown_url },
+        );
+    }
 
     try w.print("WebUI launched at {s}\n", .{report.webui_url});
     return out.toOwnedSlice();
@@ -651,9 +661,11 @@ fn runDesktop(
             .idle_timeout_sec = rt.settings.performance.idle_timeout_sec,
             .pause_when_occluded = rt.settings.performance.pause_when_occluded,
             .acp_enabled = rt.settings.acp.enabled,
+            .acp_transport = rt.settings.acp.transport,
             .acp_protocol = rt.settings.acp.protocol,
             .acp_running = acp_runner.isRunning(),
             .acp_command = rt.settings.acp.command(),
+            .acp_url = rt.settings.acp.url(),
             .webui_url = url,
         })) |banner| {
             defer gpa.free(banner);

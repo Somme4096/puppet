@@ -2,6 +2,7 @@ const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
 const protocol = @import("protocol.zig");
+const remote = @import("remote.zig");
 
 pub const IngestOutput = struct {
     emotion: core.avatar.Emotion,
@@ -583,17 +584,28 @@ fn readerWorkerMain(ctx: *ReaderWorkerCtx) void {
     }
 }
 
+fn pushInboxFromRemote(ctx: *anyopaque, gpa: std.mem.Allocator, io: std.Io, payload: []const u8) void {
+    const inbox: *AcpInbox = @ptrCast(@alignCast(ctx));
+    inbox.push(gpa, io, payload) catch {};
+}
+
 pub const AcpRunner = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     inbox: *AcpInbox,
     child: ?std.process.Child = null,
+    remote_client: ?*remote.RemoteClient = null,
     reader_ctx: ?*ReaderWorkerCtx = null,
     reader_thread: ?std.Thread = null,
+    active_transport: core.settings.AcpTransport = .stdio,
     active_cmd_buf: [core.settings.path_capacity]u8 = @splat(0),
     active_cmd_len: usize = 0,
     active_cwd_buf: [core.settings.path_capacity]u8 = @splat(0),
     active_cwd_len: usize = 0,
+    active_url_buf: [core.settings.path_capacity]u8 = @splat(0),
+    active_url_len: usize = 0,
+    active_auth_buf: [core.settings.path_capacity]u8 = @splat(0),
+    active_auth_len: usize = 0,
     active_protocol: core.settings.AcpProtocolPreference = .auto,
     next_id: i64 = 1,
 
@@ -610,7 +622,7 @@ pub const AcpRunner = struct {
     }
 
     pub fn isRunning(self: *const AcpRunner) bool {
-        return self.child != null;
+        return self.child != null or self.remote_client != null;
     }
 
     pub fn activeCommand(self: *const AcpRunner) []const u8 {
@@ -621,7 +633,19 @@ pub const AcpRunner = struct {
         return self.active_cwd_buf[0..@min(self.active_cwd_len, self.active_cwd_buf.len)];
     }
 
+    pub fn activeUrl(self: *const AcpRunner) []const u8 {
+        return self.active_url_buf[0..@min(self.active_url_len, self.active_url_buf.len)];
+    }
+
+    fn activeAuth(self: *const AcpRunner) []const u8 {
+        return self.active_auth_buf[0..@min(self.active_auth_len, self.active_auth_buf.len)];
+    }
+
     pub fn stop(self: *AcpRunner) void {
+        if (self.remote_client) |rc| {
+            rc.deinit();
+            self.remote_client = null;
+        }
         if (self.child) |*c| {
             if (c.stdin) |stdin_file| {
                 stdin_file.close(self.io);
@@ -640,9 +664,14 @@ pub const AcpRunner = struct {
         }
         self.active_cmd_len = 0;
         self.active_cwd_len = 0;
+        self.active_url_len = 0;
+        self.active_auth_len = 0;
     }
 
     pub fn sendNdjsonBytes(self: *AcpRunner, bytes: []const u8) !void {
+        if (self.remote_client) |rc| {
+            return rc.sendBytes(bytes);
+        }
         const c = if (self.child) |*ptr| ptr else return error.NotRunning;
         const stdin_file = c.stdin orelse return error.StdinClosed;
         var buf: [4096]u8 = undefined;
@@ -664,15 +693,76 @@ pub const AcpRunner = struct {
         client_name: []const u8,
         client_version: []const u8,
     ) void {
-        const desired_cmd = if (cfg.enabled) std.mem.trim(u8, cfg.command(), " \t\r\n") else "";
+        if (!cfg.enabled) {
+            if (self.isRunning()) self.stop();
+            return;
+        }
+
+        const init_ver: u16 = switch (cfg.protocol) {
+            .v1 => protocol.protocol_v1,
+            .auto, .v2 => protocol.protocol_v2,
+        };
+
+        switch (cfg.transport) {
+            .http, .websocket => {
+                const desired_url = std.mem.trim(u8, cfg.url(), " \t\r\n");
+                const desired_auth = std.mem.trim(u8, cfg.authToken(), " \t\r\n");
+                if (desired_url.len == 0) {
+                    if (self.isRunning()) self.stop();
+                    return;
+                }
+                if (self.remote_client != null and
+                    self.active_transport == cfg.transport and
+                    std.mem.eql(u8, self.activeUrl(), desired_url) and
+                    std.mem.eql(u8, self.activeAuth(), desired_auth) and
+                    self.active_protocol == cfg.protocol)
+                {
+                    return;
+                }
+                self.stop();
+
+                const req_id = self.next_id;
+                self.next_id += 1;
+                const kind: remote.TransportKind = if (cfg.transport == .http) .http else .websocket;
+                const rc = remote.RemoteClient.start(
+                    self.gpa,
+                    self.io,
+                    .{ .ctx = self.inbox, .push_fn = pushInboxFromRemote },
+                    .{
+                        .kind = kind,
+                        .url = desired_url,
+                        .auth_token = desired_auth,
+                        .protocol_version = init_ver,
+                        .client_name = client_name,
+                        .client_version = client_version,
+                        .request_id = req_id,
+                    },
+                ) catch return;
+
+                self.remote_client = rc;
+                self.active_transport = cfg.transport;
+                const url_len = @min(desired_url.len, self.active_url_buf.len);
+                if (url_len > 0) @memcpy(self.active_url_buf[0..url_len], desired_url[0..url_len]);
+                self.active_url_len = url_len;
+                const auth_len = @min(desired_auth.len, self.active_auth_buf.len);
+                if (auth_len > 0) @memcpy(self.active_auth_buf[0..auth_len], desired_auth[0..auth_len]);
+                self.active_auth_len = auth_len;
+                self.active_protocol = cfg.protocol;
+                return;
+            },
+            .stdio => {},
+        }
+
+        const desired_cmd = std.mem.trim(u8, cfg.command(), " \t\r\n");
         const desired_cwd = std.mem.trim(u8, cfg.cwd(), " \t\r\n");
 
         if (desired_cmd.len == 0) {
-            if (self.child != null) self.stop();
+            if (self.isRunning()) self.stop();
             return;
         }
 
         if (self.child != null and
+            self.active_transport == .stdio and
             std.mem.eql(u8, self.activeCommand(), desired_cmd) and
             std.mem.eql(u8, self.activeCwd(), desired_cwd) and
             self.active_protocol == cfg.protocol)
@@ -692,6 +782,7 @@ pub const AcpRunner = struct {
         }) catch return;
 
         self.child = spawned;
+        self.active_transport = .stdio;
         const cmd_len = @min(desired_cmd.len, self.active_cmd_buf.len);
         if (cmd_len > 0) @memcpy(self.active_cmd_buf[0..cmd_len], desired_cmd[0..cmd_len]);
         self.active_cmd_len = cmd_len;
@@ -718,10 +809,6 @@ pub const AcpRunner = struct {
             } else |_| {}
         }
 
-        const init_ver: u16 = switch (cfg.protocol) {
-            .v1 => protocol.protocol_v1,
-            .auto, .v2 => protocol.protocol_v2,
-        };
         const req_id = self.next_id;
         self.next_id += 1;
         if (protocol.buildInitializeNdjsonAlloc(self.gpa, req_id, init_ver, client_name, client_version)) |init_bytes| {

@@ -4,10 +4,13 @@ const core = @import("../core/mod.zig");
 
 pub const protocol = @import("protocol.zig");
 pub const engine = @import("engine.zig");
+pub const remote = @import("remote.zig");
 
 pub const AcpEngine = engine.AcpEngine;
 pub const AcpInbox = engine.AcpInbox;
 pub const AcpRunner = engine.AcpRunner;
+pub const RemoteClient = remote.RemoteClient;
+pub const SseParser = remote.SseParser;
 pub const Engine = engine.AcpEngine;
 pub const Inbox = engine.AcpInbox;
 pub const Runner = engine.AcpRunner;

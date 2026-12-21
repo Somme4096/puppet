@@ -153,16 +153,41 @@
             </label>
 
             <div class="row">
+              <label class="row-label" for="sel-acp-transport">Transport</label>
+              <div class="row-control">
+                <select id="sel-acp-transport" class="select-input text-input-wide" data-str="acp.transport">
+                  <option value="stdio">Subprocess (stdio)</option>
+                  <option value="http">Streamable HTTP + SSE</option>
+                  <option value="websocket">WebSocket</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="row" data-acp-transports="stdio">
               <label class="row-label" for="inp-acp-command">Command</label>
               <div class="row-control">
                 <input id="inp-acp-command" type="text" class="text-input text-input-wide" data-str="acp.command" placeholder="agy acp" />
               </div>
             </div>
 
-            <div class="row">
+            <div class="row" data-acp-transports="stdio">
               <label class="row-label" for="inp-acp-cwd">Working Directory</label>
               <div class="row-control">
                 <input id="inp-acp-cwd" type="text" class="text-input text-input-wide" data-str="acp.cwd" placeholder="Current directory" />
+              </div>
+            </div>
+
+            <div class="row" data-acp-transports="http,websocket" hidden>
+              <label class="row-label" for="inp-acp-url">Endpoint URL</label>
+              <div class="row-control">
+                <input id="inp-acp-url" type="text" class="text-input text-input-wide" data-str="acp.url" placeholder="http://127.0.0.1:8080/acp" />
+              </div>
+            </div>
+
+            <div class="row" data-acp-transports="http,websocket" hidden>
+              <label class="row-label" for="inp-acp-auth-token">Auth Token</label>
+              <div class="row-control">
+                <input id="inp-acp-auth-token" type="password" class="text-input text-input-wide" data-str="acp.auth_token" placeholder="Optional bearer token" />
               </div>
             </div>
           </div>

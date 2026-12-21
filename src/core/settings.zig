@@ -17,6 +17,12 @@ pub const AcpProtocolPreference = enum {
     v2,
 };
 
+pub const AcpTransport = enum {
+    stdio,
+    http,
+    websocket,
+};
+
 pub const TtsProtocol = enum {
     openai,
     elevenlabs,
@@ -124,11 +130,16 @@ pub const PerformanceSettings = struct {
 
 pub const AcpSettings = struct {
     enabled: bool = true,
+    transport: AcpTransport = .stdio,
     protocol: AcpProtocolPreference = .auto,
     command_buf: [path_capacity]u8 = @splat(0),
     command_len: usize = 0,
     cwd_buf: [path_capacity]u8 = @splat(0),
     cwd_len: usize = 0,
+    url_buf: [path_capacity]u8 = @splat(0),
+    url_len: usize = 0,
+    auth_token_buf: [path_capacity]u8 = @splat(0),
+    auth_token_len: usize = 0,
     auto_approve_readonly: bool = false,
 
     pub fn command(self: *const AcpSettings) []const u8 {
@@ -147,6 +158,24 @@ pub const AcpSettings = struct {
 
     pub fn setCwd(self: *AcpSettings, dir: []const u8) void {
         copyBoundedString(path_capacity, &self.cwd_buf, &self.cwd_len, dir);
+    }
+
+    pub fn url(self: *const AcpSettings) []const u8 {
+        const len = @min(self.url_len, self.url_buf.len);
+        return self.url_buf[0..len];
+    }
+
+    pub fn setUrl(self: *AcpSettings, endpoint: []const u8) void {
+        copyBoundedString(path_capacity, &self.url_buf, &self.url_len, endpoint);
+    }
+
+    pub fn authToken(self: *const AcpSettings) []const u8 {
+        const len = @min(self.auth_token_len, self.auth_token_buf.len);
+        return self.auth_token_buf[0..len];
+    }
+
+    pub fn setAuthToken(self: *AcpSettings, token: []const u8) void {
+        copyBoundedString(path_capacity, &self.auth_token_buf, &self.auth_token_len, token);
     }
 };
 
@@ -298,9 +327,12 @@ const SerializedPerformance = struct {
 
 const SerializedAcp = struct {
     enabled: bool = true,
+    transport: []const u8 = "stdio",
     protocol: []const u8 = "auto",
     command: []const u8 = "",
     cwd: []const u8 = "",
+    url: []const u8 = "",
+    auth_token: []const u8 = "",
     auto_approve_readonly: bool = false,
 };
 
@@ -382,9 +414,12 @@ const PatchPerformance = struct {
 
 const PatchAcp = struct {
     enabled: ?bool = null,
+    transport: ?[]const u8 = null,
     protocol: ?[]const u8 = null,
     command: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    auth_token: ?[]const u8 = null,
     auto_approve_readonly: ?bool = null,
 };
 
@@ -466,9 +501,12 @@ const TomlPerformancePatch = struct {
 
 const TomlAcpPatch = struct {
     enabled: ?bool = null,
+    transport: ?AcpTransport = null,
     protocol: ?AcpProtocolPreference = null,
     command: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    auth_token: ?[]const u8 = null,
     auto_approve_readonly: ?bool = null,
 };
 
@@ -674,9 +712,12 @@ pub const AppSettings = struct {
 
         try toml.writeSection(w, "acp");
         try toml.writeBoolField(w, "enabled", copy.acp.enabled);
+        try toml.writeStringField(w, "transport", @tagName(copy.acp.transport));
         try toml.writeStringField(w, "protocol", @tagName(copy.acp.protocol));
         try toml.writeStringField(w, "command", copy.acp.command());
         try toml.writeStringField(w, "cwd", copy.acp.cwd());
+        try toml.writeStringField(w, "url", copy.acp.url());
+        try toml.writeStringField(w, "auth_token", copy.acp.authToken());
         try toml.writeBoolField(w, "auto_approve_readonly", copy.acp.auto_approve_readonly);
         try w.writeByte('\n');
 
@@ -781,9 +822,12 @@ pub const AppSettings = struct {
         }
         if (patch.acp) |a| {
             if (a.enabled) |v| next.acp.enabled = v;
+            if (a.transport) |v| next.acp.transport = v;
             if (a.protocol) |v| next.acp.protocol = v;
             if (a.command) |c| next.acp.setCommand(c);
             if (a.cwd) |c| next.acp.setCwd(c);
+            if (a.url) |u| next.acp.setUrl(u);
+            if (a.auth_token) |tok| next.acp.setAuthToken(tok);
             if (a.auto_approve_readonly) |v| next.acp.auto_approve_readonly = v;
         }
         if (patch.tts) |t| {
@@ -877,9 +921,12 @@ pub const AppSettings = struct {
             },
             .acp = .{
                 .enabled = copy.acp.enabled,
+                .transport = @tagName(copy.acp.transport),
                 .protocol = @tagName(copy.acp.protocol),
                 .command = copy.acp.command(),
                 .cwd = copy.acp.cwd(),
+                .url = copy.acp.url(),
+                .auth_token = copy.acp.authToken(),
                 .auto_approve_readonly = copy.acp.auto_approve_readonly,
             },
             .tts = .{
@@ -960,11 +1007,16 @@ pub const AppSettings = struct {
         }
         if (patch.acp) |a| {
             if (a.enabled) |v| next.acp.enabled = v;
+            if (a.transport) |tr| {
+                next.acp.transport = std.meta.stringToEnum(AcpTransport, tr) orelse return error.InvalidEnumValue;
+            }
             if (a.protocol) |pr| {
                 next.acp.protocol = std.meta.stringToEnum(AcpProtocolPreference, pr) orelse return error.InvalidEnumValue;
             }
             if (a.command) |c| next.acp.setCommand(c);
             if (a.cwd) |c| next.acp.setCwd(c);
+            if (a.url) |u| next.acp.setUrl(u);
+            if (a.auth_token) |tok| next.acp.setAuthToken(tok);
             if (a.auto_approve_readonly) |v| next.acp.auto_approve_readonly = v;
         }
         if (patch.tts) |t| {
@@ -1503,6 +1555,7 @@ test "settings toml and json serialization roundtrip cleanly" {
             s.model.kind = smith.value(avatar.AvatarModelType);
             s.motion.magic_profile = smith.value(MagicProfile);
             s.acp.enabled = smith.value(bool);
+            s.acp.transport = smith.value(AcpTransport);
             s.acp.protocol = smith.value(AcpProtocolPreference);
             s.tts.enabled = smith.value(bool);
             s.tts.protocol = smith.value(TtsProtocol);
@@ -1517,11 +1570,15 @@ test "settings toml and json serialization roundtrip cleanly" {
 
             var path_buf: [32]u8 = undefined;
             var cmd_buf: [32]u8 = undefined;
+            var acp_url_buf: [32]u8 = undefined;
+            var acp_tok_buf: [24]u8 = undefined;
             var sdl_buf: [24]u8 = undefined;
             var tts_url_buf: [32]u8 = undefined;
             var tts_voice_buf: [20]u8 = undefined;
             s.model.setModelPath(safeWord(smith, &path_buf));
             s.acp.setCommand(safeWord(smith, &cmd_buf));
+            s.acp.setUrl(safeWord(smith, &acp_url_buf));
+            s.acp.setAuthToken(safeWord(smith, &acp_tok_buf));
             s.window.setSdlPath(safeWord(smith, &sdl_buf));
             s.tts.setUrl(safeWord(smith, &tts_url_buf));
             s.tts.setVoice(safeWord(smith, &tts_voice_buf));
@@ -1537,7 +1594,10 @@ test "settings toml and json serialization roundtrip cleanly" {
             try std.testing.expectEqual(s.model.kind, toml_round.model.kind);
             try std.testing.expectEqual(s.motion.magic_profile, toml_round.motion.magic_profile);
             try std.testing.expectEqual(s.acp.enabled, toml_round.acp.enabled);
+            try std.testing.expectEqual(s.acp.transport, toml_round.acp.transport);
             try std.testing.expectEqual(s.acp.protocol, toml_round.acp.protocol);
+            try std.testing.expectEqualStrings(s.acp.url(), toml_round.acp.url());
+            try std.testing.expectEqualStrings(s.acp.authToken(), toml_round.acp.authToken());
             try std.testing.expectEqual(s.tts.enabled, toml_round.tts.enabled);
             try std.testing.expectEqual(s.tts.protocol, toml_round.tts.protocol);
             try std.testing.expectEqualStrings(s.tts.url(), toml_round.tts.url());
@@ -1564,6 +1624,9 @@ test "settings toml and json serialization roundtrip cleanly" {
             try std.testing.expectEqual(s.tts.protocol, json_round.tts.protocol);
             try std.testing.expectEqualStrings(s.tts.voice(), json_round.tts.voice());
             try std.testing.expectEqualStrings(s.acp.command(), json_round.acp.command());
+            try std.testing.expectEqual(s.acp.transport, json_round.acp.transport);
+            try std.testing.expectEqualStrings(s.acp.url(), json_round.acp.url());
+            try std.testing.expectEqualStrings(s.acp.authToken(), json_round.acp.authToken());
         }
     }.property, .{});
 }

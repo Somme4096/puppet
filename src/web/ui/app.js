@@ -21,6 +21,7 @@ const el = {
   outIdleFps: document.getElementById("out-idle-fps"),
   outTtsSpeed: document.getElementById("out-tts-speed"),
   outTtsVolume: document.getElementById("out-tts-volume"),
+  inpAcpUrl: document.getElementById("inp-acp-url"),
   selTtsProtocol: document.getElementById("sel-tts-protocol"),
   inpTtsUrl: document.getElementById("inp-tts-url"),
   inpTtsApiKey: document.getElementById("inp-tts-api-key"),
@@ -100,6 +101,25 @@ const TTS_PROVIDER_META = {
     language: "en",
   },
 };
+
+function syncAcpTransportFields(transportRaw) {
+  const transport =
+    transportRaw === "http" || transportRaw === "websocket"
+      ? transportRaw
+      : "stdio";
+  for (const row of document.querySelectorAll("[data-acp-transports]")) {
+    const allowed = String(row.dataset.acpTransports || "")
+      .split(",")
+      .map((s) => s.trim());
+    row.hidden = !allowed.includes(transport);
+  }
+  if (el.inpAcpUrl) {
+    el.inpAcpUrl.placeholder =
+      transport === "websocket"
+        ? "ws://127.0.0.1:8080/acp"
+        : "http://127.0.0.1:8080/acp";
+  }
+}
 
 function syncTtsProviderFields(protocolRaw) {
   const proto = TTS_PROVIDER_META[protocolRaw] ? protocolRaw : "openai";
@@ -214,6 +234,7 @@ function populateControls(settings) {
   }
 
   syncOutputs(settings);
+  syncAcpTransportFields(settings.acp?.transport);
   syncTtsProviderFields(settings.tts?.protocol);
 }
 
@@ -531,7 +552,9 @@ function bindControls() {
     const onStrChange = () => {
       if (!state.settings) return;
       setByPath(state.settings, input.dataset.str, input.value);
-      if (input.dataset.str === "tts.protocol") {
+      if (input.dataset.str === "acp.transport") {
+        syncAcpTransportFields(input.value);
+      } else if (input.dataset.str === "tts.protocol") {
         syncTtsProviderFields(input.value);
       }
       scheduleSave();
