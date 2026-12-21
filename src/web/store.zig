@@ -59,6 +59,13 @@ pub const PendingActions = struct {
     reset_view: bool = false,
     reset_acp: bool = false,
     shutdown: bool = false,
+    tts_test_buf: [256]u8 = @splat(0),
+    tts_test_len: usize = 0,
+
+    pub fn ttsTestText(self: *const PendingActions) []const u8 {
+        const len = @min(self.tts_test_len, self.tts_test_buf.len);
+        return self.tts_test_buf[0..len];
+    }
 };
 
 const StoredConfigFileEntry = struct {
@@ -83,6 +90,8 @@ pub const ConfigStore = struct {
     pending_reset_view: bool = false,
     pending_reset_acp: bool = false,
     pending_shutdown: bool = false,
+    pending_tts_test_buf: [256]u8 = @splat(0),
+    pending_tts_test_len: usize = 0,
     fps: f32 = 0.0,
     target_fps: u16 = 60,
     pacer_mode: []const u8 = "active",
@@ -542,6 +551,16 @@ pub const ConfigStore = struct {
         self.pending_shutdown = true;
     }
 
+    pub fn queueTtsTest(self: *ConfigStore, io: std.Io, text: []const u8) void {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const len = @min(trimmed.len, self.pending_tts_test_buf.len);
+        @memcpy(self.pending_tts_test_buf[0..len], trimmed[0..len]);
+        self.pending_tts_test_len = len;
+    }
+
     pub fn ingestAcpPayload(
         self: *ConfigStore,
         gpa: std.mem.Allocator,
@@ -581,6 +600,12 @@ pub const ConfigStore = struct {
         };
         if (self.pending_settings_sync) {
             out.settings = self.loaded.settings;
+        }
+        if (self.pending_tts_test_len > 0) {
+            const len = @min(self.pending_tts_test_len, out.tts_test_buf.len);
+            @memcpy(out.tts_test_buf[0..len], self.pending_tts_test_buf[0..len]);
+            out.tts_test_len = len;
+            self.pending_tts_test_len = 0;
         }
         self.pending_settings_sync = false;
         self.pending_reload_model = false;

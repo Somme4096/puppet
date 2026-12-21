@@ -7,6 +7,11 @@ pub const IngestOutput = struct {
     emotion: core.avatar.Emotion,
     activity: core.avatar.ActivityState,
     speech_delta: []const u8 = "",
+    audio_mime: []const u8 = "",
+    audio_base64: []const u8 = "",
+    turn_received_audio: bool = false,
+    turn_finished: bool = false,
+    cancelled: bool = false,
     speech_active: bool = false,
     wake_active: bool = false,
     is_idle: bool = false,
@@ -21,16 +26,21 @@ pub const AcpEngine = struct {
     pending_permissions: u32 = 0,
     compacting: bool = false,
     speech_active: bool = false,
+    turn_received_audio: bool = false,
     auto_approve_readonly: bool = false,
     negotiated_protocol: u16 = protocol.protocol_v2,
     processed_frames: u64 = 0,
     pending_replies: std.ArrayList([]u8) = .empty,
     speech_buf: std.ArrayList(u8) = .empty,
+    audio_mime_buf: std.ArrayList(u8) = .empty,
+    audio_data_buf: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *AcpEngine, gpa: std.mem.Allocator) void {
         self.clearReplies(gpa);
         self.pending_replies.deinit(gpa);
         self.speech_buf.deinit(gpa);
+        self.audio_mime_buf.deinit(gpa);
+        self.audio_data_buf.deinit(gpa);
     }
 
     pub fn clearReplies(self: *AcpEngine, gpa: std.mem.Allocator) void {
@@ -47,10 +57,16 @@ pub const AcpEngine = struct {
         replies.clearRetainingCapacity();
         var speech = self.speech_buf;
         speech.clearRetainingCapacity();
+        var audio_mime = self.audio_mime_buf;
+        audio_mime.clearRetainingCapacity();
+        var audio_data = self.audio_data_buf;
+        audio_data.clearRetainingCapacity();
         self.* = .{
             .auto_approve_readonly = keep_auto,
             .pending_replies = replies,
             .speech_buf = speech,
+            .audio_mime_buf = audio_mime,
+            .audio_data_buf = audio_data,
         };
     }
 
@@ -68,6 +84,7 @@ pub const AcpEngine = struct {
         return .{
             .emotion = self.emotion,
             .activity = self.activity,
+            .turn_received_audio = self.turn_received_audio,
             .speech_active = self.speech_active,
             .wake_active = self.activity != .idle,
             .is_idle = self.activity == .idle,
@@ -127,21 +144,39 @@ pub const AcpEngine = struct {
             try self.speech_buf.appendSlice(gpa, out.speech_delta);
             out.speech_delta = self.speech_buf.items;
         }
+        if (out.audio_base64.len > 0) {
+            self.audio_mime_buf.clearRetainingCapacity();
+            try self.audio_mime_buf.appendSlice(gpa, out.audio_mime);
+            out.audio_mime = self.audio_mime_buf.items;
+
+            self.audio_data_buf.clearRetainingCapacity();
+            try self.audio_data_buf.appendSlice(gpa, out.audio_base64);
+            out.audio_base64 = self.audio_data_buf.items;
+        }
         return out;
     }
 
     pub fn onSessionUpdate(self: *AcpEngine, update: protocol.SessionUpdate) IngestOutput {
         var speech_delta: []const u8 = "";
+        var audio_mime: []const u8 = "";
+        var audio_base64: []const u8 = "";
+        var turn_finished = false;
         var wake_active = false;
 
         switch (update) {
-            .agent_message_text => |maybe_text| {
+            .agent_message => |content| {
                 self.activity = .talking;
                 if (self.emotion == .think) self.emotion = .neutral;
                 if (!self.in_replay) {
-                    if (maybe_text) |t| {
+                    if (content.audio) |audio_blk| {
+                        audio_mime = audio_blk.mime_type;
+                        audio_base64 = audio_blk.data;
+                        self.turn_received_audio = true;
+                        self.speech_active = true;
+                    }
+                    if (content.text) |t| {
                         speech_delta = t;
-                        self.speech_active = t.len > 0;
+                        if (t.len > 0) self.speech_active = true;
                     }
                     wake_active = true;
                 }
@@ -156,6 +191,7 @@ pub const AcpEngine = struct {
                 self.activity = .thinking;
                 self.emotion = .curious;
                 self.speech_active = false;
+                self.turn_received_audio = false;
                 wake_active = !self.in_replay;
             },
             .tool_call => |tc| {
@@ -182,6 +218,9 @@ pub const AcpEngine = struct {
                 wake_active = !self.in_replay;
             },
             .state_update => |st| {
+                if (st.state == .idle and !self.in_replay) {
+                    turn_finished = true;
+                }
                 self.applyStateUpdate(st, &wake_active);
             },
             .planning => {
@@ -253,6 +292,10 @@ pub const AcpEngine = struct {
             .emotion = self.emotion,
             .activity = self.activity,
             .speech_delta = speech_delta,
+            .audio_mime = audio_mime,
+            .audio_base64 = audio_base64,
+            .turn_received_audio = self.turn_received_audio,
+            .turn_finished = turn_finished,
             .speech_active = self.speech_active,
             .wake_active = wake_active,
             .is_idle = self.activity == .idle,
@@ -312,19 +355,23 @@ pub const AcpEngine = struct {
 
     pub fn onClientMethod(self: *AcpEngine, method: protocol.Method) IngestOutput {
         var wake_active = false;
+        var cancelled = false;
         switch (method) {
             .session_prompt => {
                 self.activity = .thinking;
                 self.emotion = .curious;
                 self.speech_active = false;
+                self.turn_received_audio = false;
                 wake_active = true;
             },
             .session_cancel => {
                 self.activity = .idle;
                 self.emotion = .neutral;
                 self.speech_active = false;
+                self.turn_received_audio = false;
                 self.active_tools = 0;
                 self.pending_permissions = 0;
+                cancelled = true;
             },
             .session_resume => {
                 self.beginReplay();
@@ -337,16 +384,22 @@ pub const AcpEngine = struct {
         }
         var out = self.snapshot();
         out.wake_active = wake_active or out.wake_active;
+        out.cancelled = cancelled;
         return out;
     }
 
     pub fn onPromptResponse(self: *AcpEngine, resp: protocol.PromptResponse) IngestOutput {
+        var turn_finished = false;
         if (resp.stop_reason) |sr| {
             self.activity = .idle;
             self.speech_active = false;
+            self.turn_received_audio = false;
             self.emotion = emotionForStopReason(sr);
+            turn_finished = true;
         }
-        return self.snapshot();
+        var out = self.snapshot();
+        out.turn_finished = turn_finished;
+        return out;
     }
 
     pub fn onPermissionResolved(self: *AcpEngine, approved: bool) IngestOutput {
@@ -395,6 +448,7 @@ pub const AcpEngine = struct {
             .idle => {
                 self.activity = .idle;
                 self.speech_active = false;
+                self.turn_received_audio = false;
                 self.active_tools = 0;
                 self.pending_permissions = 0;
                 self.emotion = if (st.stop_reason) |sr| emotionForStopReason(sr) else .neutral;
@@ -498,13 +552,33 @@ const ReaderWorkerCtx = struct {
 };
 
 fn readerWorkerMain(ctx: *ReaderWorkerCtx) void {
-    var buf: [65536]u8 = undefined;
-    var fr = ctx.stdout.readerStreaming(ctx.io, &buf);
+    var io_buf: [16384]u8 = undefined;
+    var fr = ctx.stdout.readerStreaming(ctx.io, &io_buf);
     const reader = &fr.interface;
-    while (reader.takeDelimiter('\n') catch null) |raw| {
-        const line = std.mem.trimEnd(u8, raw, "\r");
-        if (line.len > 0) {
-            ctx.inbox.push(ctx.gpa, ctx.io, line) catch break;
+    var line_buf: protocol.LineBuffer = .{ .max_line_bytes = 8 * 1024 * 1024 };
+    defer line_buf.deinit(ctx.gpa);
+
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = reader.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        line_buf.pushBytes(ctx.gpa, chunk[0..n]) catch {
+            line_buf.clear();
+            continue;
+        };
+        while (line_buf.nextLineAlloc(ctx.gpa) catch null) |line| {
+            defer ctx.gpa.free(line);
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len > 0) {
+                ctx.inbox.push(ctx.gpa, ctx.io, trimmed) catch return;
+            }
+        }
+    }
+    if (line_buf.flushRemainingAlloc(ctx.gpa) catch null) |tail| {
+        defer ctx.gpa.free(tail);
+        const trimmed = std.mem.trim(u8, tail, " \t\r");
+        if (trimmed.len > 0) {
+            ctx.inbox.push(ctx.gpa, ctx.io, trimmed) catch {};
         }
     }
 }
@@ -706,7 +780,17 @@ test "AcpEngine maps ACP v1/v2 lines, speech deltas, stop reasons, and read-only
             const out_stop = try engine.ingestLine(gpa, stop_line);
             try std.testing.expectEqual(core.avatar.ActivityState.idle, out_stop.activity);
             try std.testing.expectEqual(core.avatar.Emotion.happy, out_stop.emotion);
+            try std.testing.expect(out_stop.turn_finished);
             try std.testing.expectEqual(@as(u64, 4), engine.processed_frames);
+
+            const audio_line =
+                \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"audio","mimeType":"audio/wav","data":"UklGRg=="}}}}
+            ;
+            const out_audio = try engine.ingestLine(gpa, audio_line);
+            try std.testing.expectEqual(core.avatar.ActivityState.talking, out_audio.activity);
+            try std.testing.expect(out_audio.turn_received_audio);
+            try std.testing.expectEqualStrings("audio/wav", out_audio.audio_mime);
+            try std.testing.expectEqualStrings("UklGRg==", out_audio.audio_base64);
         }
     }.property, .{});
 }

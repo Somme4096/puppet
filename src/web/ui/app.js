@@ -19,9 +19,107 @@ const el = {
   outOpacity: document.getElementById("out-opacity"),
   outActiveFps: document.getElementById("out-active-fps"),
   outIdleFps: document.getElementById("out-idle-fps"),
+  outTtsSpeed: document.getElementById("out-tts-speed"),
+  outTtsVolume: document.getElementById("out-tts-volume"),
+  selTtsProtocol: document.getElementById("sel-tts-protocol"),
+  inpTtsUrl: document.getElementById("inp-tts-url"),
+  inpTtsApiKey: document.getElementById("inp-tts-api-key"),
+  lblTtsApiKey: document.getElementById("lbl-tts-api-key"),
+  inpTtsModel: document.getElementById("inp-tts-model"),
+  inpTtsVoice: document.getElementById("inp-tts-voice"),
+  lblTtsVoice: document.getElementById("lbl-tts-voice"),
+  inpTtsLanguage: document.getElementById("inp-tts-language"),
+  inpTtsTest: document.getElementById("inp-tts-test"),
+  btnTtsTest: document.getElementById("act-tts-test"),
   btnReload: document.getElementById("act-reload"),
   btnSave: document.getElementById("act-save"),
 };
+
+const TTS_PROVIDER_META = {
+  openai: {
+    url: "https://api.openai.com/v1",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "sk-... (optional for local servers)",
+    model: "tts-1",
+    voiceLabel: "Voice",
+    voicePlaceholder: "alloy",
+    language: "",
+  },
+  elevenlabs: {
+    url: "https://api.elevenlabs.io",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "xi-api-key",
+    model: "eleven_multilingual_v2",
+    voiceLabel: "Voice ID",
+    voicePlaceholder: "21m00Tcm4TlvDq8ikWAM",
+    language: "",
+  },
+  azure: {
+    url: "https://eastus.tts.speech.microsoft.com/cognitiveservices/v1",
+    apiKeyLabel: "Subscription Key",
+    apiKeyPlaceholder: "Azure Speech key",
+    model: "",
+    voiceLabel: "Voice",
+    voicePlaceholder: "en-US-JennyNeural",
+    language: "en-US",
+  },
+  google: {
+    url: "https://texttospeech.googleapis.com/v1/text:synthesize",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "Google Cloud API key",
+    model: "",
+    voiceLabel: "Voice",
+    voicePlaceholder: "en-US-Neural2-F",
+    language: "en-US",
+  },
+  voicevox: {
+    url: "http://127.0.0.1:50021",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "Optional bearer token",
+    model: "",
+    voiceLabel: "Speaker ID",
+    voicePlaceholder: "1",
+    language: "",
+  },
+  fish_audio: {
+    url: "https://api.fish.audio/v1/tts",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "Fish Audio API key",
+    model: "s1",
+    voiceLabel: "Reference ID",
+    voicePlaceholder: "Optional voice reference ID",
+    language: "",
+  },
+  cartesia: {
+    url: "https://api.cartesia.ai/tts/bytes",
+    apiKeyLabel: "API Key",
+    apiKeyPlaceholder: "Cartesia API key",
+    model: "sonic-2",
+    voiceLabel: "Voice ID",
+    voicePlaceholder: "Cartesia voice UUID",
+    language: "en",
+  },
+};
+
+function syncTtsProviderFields(protocolRaw) {
+  const proto = TTS_PROVIDER_META[protocolRaw] ? protocolRaw : "openai";
+  const meta = TTS_PROVIDER_META[proto];
+
+  for (const row of document.querySelectorAll("[data-tts-protocols]")) {
+    const allowed = String(row.dataset.ttsProtocols || "")
+      .split(",")
+      .map((s) => s.trim());
+    row.hidden = !allowed.includes(proto);
+  }
+
+  if (el.inpTtsUrl) el.inpTtsUrl.placeholder = meta.url;
+  if (el.lblTtsApiKey) el.lblTtsApiKey.textContent = meta.apiKeyLabel;
+  if (el.inpTtsApiKey) el.inpTtsApiKey.placeholder = meta.apiKeyPlaceholder;
+  if (el.inpTtsModel && meta.model) el.inpTtsModel.placeholder = meta.model;
+  if (el.lblTtsVoice) el.lblTtsVoice.textContent = meta.voiceLabel;
+  if (el.inpTtsVoice) el.inpTtsVoice.placeholder = meta.voicePlaceholder;
+  if (el.inpTtsLanguage && meta.language) el.inpTtsLanguage.placeholder = meta.language;
+}
 
 function getByPath(obj, path) {
   return path.split(".").reduce((acc, part) => (acc == null ? undefined : acc[part]), obj);
@@ -80,6 +178,12 @@ function syncOutputs(settings) {
   if (el.outIdleFps) {
     el.outIdleFps.textContent = String(settings.performance?.idle_fps ?? 20);
   }
+  if (el.outTtsSpeed) {
+    el.outTtsSpeed.textContent = Number(settings.tts?.speed ?? 1).toFixed(2);
+  }
+  if (el.outTtsVolume) {
+    el.outTtsVolume.textContent = Number(settings.tts?.volume ?? 1).toFixed(2);
+  }
 }
 
 function populateControls(settings) {
@@ -110,6 +214,7 @@ function populateControls(settings) {
   }
 
   syncOutputs(settings);
+  syncTtsProviderFields(settings.tts?.protocol);
 }
 
 function applyConfigEnvelope(envelope) {
@@ -423,12 +528,39 @@ function bindControls() {
   }
 
   for (const input of document.querySelectorAll("[data-str]")) {
-    input.addEventListener("input", () => {
+    const onStrChange = () => {
       if (!state.settings) return;
       setByPath(state.settings, input.dataset.str, input.value);
+      if (input.dataset.str === "tts.protocol") {
+        syncTtsProviderFields(input.value);
+      }
       scheduleSave();
-    });
+    };
+    input.addEventListener("input", onStrChange);
+    if (input.tagName === "SELECT") {
+      input.addEventListener("change", onStrChange);
+    }
   }
+
+  el.btnTtsTest?.addEventListener("click", async () => {
+    try {
+      if (state.saveTimer) {
+        clearTimeout(state.saveTimer);
+        state.saveTimer = null;
+      }
+      await flushSave();
+      const text = (el.inpTtsTest?.value || "").trim() || "Hello! Testing puppet voice output.";
+      await apiJson("/api/tts/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+      });
+      flashButtonLabel(el.btnTtsTest, "Queued", "Test");
+    } catch (err) {
+      console.error("TTS test failed:", err);
+      flashButtonLabel(el.btnTtsTest, "Failed", "Test");
+    }
+  });
 
   el.btnReload?.addEventListener("click", async () => {
     try {

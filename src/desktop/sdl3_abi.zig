@@ -19,6 +19,16 @@ pub const SDL_Scancode = u32;
 pub const SDL_MouseButtonFlags = u32;
 pub const SDL_EventType = u32;
 pub const SDL_GPUShaderFormat = u32;
+pub const SDL_AudioDeviceID = u32;
+pub const SDL_AudioFormat = u32;
+
+pub const SDL_AUDIO_F32LE: SDL_AudioFormat = 0x8120;
+pub const SDL_AUDIO_F32BE: SDL_AudioFormat = 0x9120;
+pub const SDL_AUDIO_F32: SDL_AudioFormat = if (builtin.cpu.arch.endian() == .big)
+    SDL_AUDIO_F32BE
+else
+    SDL_AUDIO_F32LE;
+pub const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: SDL_AudioDeviceID = 0xFFFFFFFF;
 
 pub const SDL_INIT_AUDIO: SDL_InitFlags = 0x00000010;
 pub const SDL_INIT_VIDEO: SDL_InitFlags = 0x00000020;
@@ -156,6 +166,20 @@ pub const SDL_Window = opaque {};
 pub const SDL_Renderer = opaque {};
 pub const SDL_Texture = opaque {};
 pub const SDL_GPUDevice = opaque {};
+pub const SDL_AudioStream = opaque {};
+
+pub const SDL_AudioSpec = extern struct {
+    format: SDL_AudioFormat,
+    channels: c_int,
+    freq: c_int,
+};
+
+pub const SDL_AudioStreamCallback = *const fn (
+    userdata: ?*anyopaque,
+    stream: *SDL_AudioStream,
+    additional_amount: c_int,
+    total_amount: c_int,
+) callconv(.c) void;
 
 pub const SDL_HitTestResult = enum(c_int) {
     normal = 0,
@@ -476,6 +500,28 @@ pub const GpuSymbols = struct {
     SDL_GetGPUDeviceDriver: ?*const fn (device: *SDL_GPUDevice) callconv(.c) ?[*:0]const u8 = null,
 };
 
+pub const AudioSymbols = struct {
+    SDL_InitSubSystem: ?*const fn (flags: SDL_InitFlags) callconv(.c) bool = null,
+    SDL_OpenAudioDeviceStream: ?*const fn (
+        devid: SDL_AudioDeviceID,
+        spec: ?*const SDL_AudioSpec,
+        callback: ?SDL_AudioStreamCallback,
+        userdata: ?*anyopaque,
+    ) callconv(.c) ?*SDL_AudioStream = null,
+    SDL_DestroyAudioStream: ?*const fn (stream: *SDL_AudioStream) callconv(.c) void = null,
+    SDL_SetAudioStreamFormat: ?*const fn (
+        stream: *SDL_AudioStream,
+        src_spec: ?*const SDL_AudioSpec,
+        dst_spec: ?*const SDL_AudioSpec,
+    ) callconv(.c) bool = null,
+    SDL_SetAudioStreamGain: ?*const fn (stream: *SDL_AudioStream, gain: f32) callconv(.c) bool = null,
+    SDL_PutAudioStreamData: ?*const fn (stream: *SDL_AudioStream, buf: *const anyopaque, len: c_int) callconv(.c) bool = null,
+    SDL_GetAudioStreamQueued: ?*const fn (stream: *SDL_AudioStream) callconv(.c) c_int = null,
+    SDL_ClearAudioStream: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,
+    SDL_ResumeAudioStreamDevice: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,
+    SDL_PauseAudioStreamDevice: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,
+};
+
 pub const default_candidates = core_dynlib.sharedLibraryCandidates(
     builtin.os.tag,
     builtin.abi,
@@ -500,6 +546,7 @@ pub const Library = struct {
     syms: Symbols,
     opt: OptionalSymbols,
     gpu: GpuSymbols,
+    audio: AudioSymbols,
 
     pub fn open() OpenError!Library {
         return openOptions(.{});
@@ -570,11 +617,19 @@ fn tryOpenPath(path: []const u8) OpenError!Library {
         "SDL_GetGPUDeviceDriver",
     );
 
+    var audio: AudioSymbols = .{};
+    const audio_info = @typeInfo(AudioSymbols).@"struct";
+    inline for (audio_info.field_names, audio_info.field_types) |field_name, field_type| {
+        const inner_fn_type = @typeInfo(field_type).optional.child;
+        @field(audio, field_name) = dyn.lookup(inner_fn_type, field_name);
+    }
+
     return .{
         .dyn = dyn,
         .syms = syms,
         .opt = opt,
         .gpu = gpu,
+        .audio = audio,
     };
 }
 
@@ -607,6 +662,7 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
             try std.testing.expectEqual(@as(usize, 16), @sizeOf(SDL_FRect));
             try std.testing.expectEqual(@as(usize, 16), @sizeOf(SDL_FColor));
             try std.testing.expectEqual(@as(usize, 32), @sizeOf(SDL_Vertex));
+            try std.testing.expectEqual(@as(usize, 12), @sizeOf(SDL_AudioSpec));
             try std.testing.expectEqual(@as(usize, 0), @offsetOf(SDL_Vertex, "position"));
             try std.testing.expectEqual(@as(usize, 8), @offsetOf(SDL_Vertex, "color"));
             try std.testing.expectEqual(@as(usize, 24), @offsetOf(SDL_Vertex, "tex_coord"));
@@ -654,6 +710,10 @@ test "sdl3 abi structs constants and host dynamic library symbol resolution matc
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_CreateSurface) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_DestroySurface) != 0);
                 try std.testing.expect(@intFromPtr(lib.syms.SDL_ClearSurface) != 0);
+                try std.testing.expect(lib.audio.SDL_OpenAudioDeviceStream != null);
+                try std.testing.expect(lib.audio.SDL_PutAudioStreamData != null);
+                try std.testing.expect(lib.audio.SDL_ResumeAudioStreamDevice != null);
+                try std.testing.expect(lib.audio.SDL_DestroyAudioStream != null);
             } else |err| switch (err) {
                 error.MissingSymbol => return err,
                 error.LibraryNotFound => {},

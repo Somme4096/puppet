@@ -17,8 +17,20 @@ pub const AcpProtocolPreference = enum {
     v2,
 };
 
+pub const TtsProtocol = enum {
+    openai,
+    elevenlabs,
+    azure,
+    google,
+    voicevox,
+    fish_audio,
+    cartesia,
+};
+
 pub const path_capacity: usize = 512;
 pub const host_capacity: usize = 64;
+pub const tts_field_capacity: usize = 128;
+pub const tts_lang_capacity: usize = 32;
 
 fn copyBoundedString(comptime cap: usize, buf: *[cap]u8, out_len: *usize, value: []const u8) void {
     const len = @min(value.len, buf.len);
@@ -138,6 +150,79 @@ pub const AcpSettings = struct {
     }
 };
 
+pub const TtsSettings = struct {
+    enabled: bool = false,
+    protocol: TtsProtocol = .openai,
+    url_buf: [path_capacity]u8 = @splat(0),
+    url_len: usize = 0,
+    api_key_buf: [path_capacity]u8 = @splat(0),
+    api_key_len: usize = 0,
+    model_buf: [tts_field_capacity]u8 = @splat(0),
+    model_len: usize = 0,
+    voice_buf: [tts_field_capacity]u8 = @splat(0),
+    voice_len: usize = 0,
+    language_buf: [tts_lang_capacity]u8 = @splat(0),
+    language_len: usize = 0,
+    instructions_buf: [path_capacity]u8 = @splat(0),
+    instructions_len: usize = 0,
+    speed: f32 = 1.0,
+    volume: f32 = 1.0,
+
+    pub fn url(self: *const TtsSettings) []const u8 {
+        const len = @min(self.url_len, self.url_buf.len);
+        return self.url_buf[0..len];
+    }
+
+    pub fn setUrl(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(path_capacity, &self.url_buf, &self.url_len, value);
+    }
+
+    pub fn apiKey(self: *const TtsSettings) []const u8 {
+        const len = @min(self.api_key_len, self.api_key_buf.len);
+        return self.api_key_buf[0..len];
+    }
+
+    pub fn setApiKey(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(path_capacity, &self.api_key_buf, &self.api_key_len, value);
+    }
+
+    pub fn model(self: *const TtsSettings) []const u8 {
+        const len = @min(self.model_len, self.model_buf.len);
+        return self.model_buf[0..len];
+    }
+
+    pub fn setModel(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(tts_field_capacity, &self.model_buf, &self.model_len, value);
+    }
+
+    pub fn voice(self: *const TtsSettings) []const u8 {
+        const len = @min(self.voice_len, self.voice_buf.len);
+        return self.voice_buf[0..len];
+    }
+
+    pub fn setVoice(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(tts_field_capacity, &self.voice_buf, &self.voice_len, value);
+    }
+
+    pub fn language(self: *const TtsSettings) []const u8 {
+        const len = @min(self.language_len, self.language_buf.len);
+        return self.language_buf[0..len];
+    }
+
+    pub fn setLanguage(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(tts_lang_capacity, &self.language_buf, &self.language_len, value);
+    }
+
+    pub fn instructions(self: *const TtsSettings) []const u8 {
+        const len = @min(self.instructions_len, self.instructions_buf.len);
+        return self.instructions_buf[0..len];
+    }
+
+    pub fn setInstructions(self: *TtsSettings, value: []const u8) void {
+        copyBoundedString(path_capacity, &self.instructions_buf, &self.instructions_len, value);
+    }
+};
+
 pub const WebSettings = struct {
     host_buf: [host_capacity]u8 = defaultHostBuf(),
     host_len: usize = "127.0.0.1".len,
@@ -219,6 +304,19 @@ const SerializedAcp = struct {
     auto_approve_readonly: bool = false,
 };
 
+const SerializedTts = struct {
+    enabled: bool = false,
+    protocol: []const u8 = "openai",
+    url: []const u8 = "",
+    api_key: []const u8 = "",
+    model: []const u8 = "",
+    voice: []const u8 = "",
+    language: []const u8 = "",
+    instructions: []const u8 = "",
+    speed: f32 = 1.0,
+    volume: f32 = 1.0,
+};
+
 const SerializedWeb = struct {
     host: []const u8 = "127.0.0.1",
     port: u16 = 4173,
@@ -233,6 +331,7 @@ const SerializedAppSettings = struct {
     window: SerializedWindow = .{},
     performance: SerializedPerformance = .{},
     acp: SerializedAcp = .{},
+    tts: SerializedTts = .{},
     web: SerializedWeb = .{},
 };
 
@@ -289,6 +388,19 @@ const PatchAcp = struct {
     auto_approve_readonly: ?bool = null,
 };
 
+const PatchTts = struct {
+    enabled: ?bool = null,
+    protocol: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    voice: ?[]const u8 = null,
+    language: ?[]const u8 = null,
+    instructions: ?[]const u8 = null,
+    speed: ?f32 = null,
+    volume: ?f32 = null,
+};
+
 const PatchWeb = struct {
     host: ?[]const u8 = null,
     port: ?u16 = null,
@@ -303,6 +415,7 @@ const PatchAppSettings = struct {
     window: ?PatchWindow = null,
     performance: ?PatchPerformance = null,
     acp: ?PatchAcp = null,
+    tts: ?PatchTts = null,
     web: ?PatchWeb = null,
 };
 
@@ -359,6 +472,19 @@ const TomlAcpPatch = struct {
     auto_approve_readonly: ?bool = null,
 };
 
+const TomlTtsPatch = struct {
+    enabled: ?bool = null,
+    protocol: ?TtsProtocol = null,
+    url: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    voice: ?[]const u8 = null,
+    language: ?[]const u8 = null,
+    instructions: ?[]const u8 = null,
+    speed: ?f32 = null,
+    volume: ?f32 = null,
+};
+
 const TomlWebPatch = struct {
     host: ?[]const u8 = null,
     port: ?u16 = null,
@@ -374,6 +500,7 @@ const TomlConfigPatch = struct {
     window: ?TomlWindowPatch = null,
     performance: ?TomlPerformancePatch = null,
     acp: ?TomlAcpPatch = null,
+    tts: ?TomlTtsPatch = null,
     web: ?TomlWebPatch = null,
 };
 
@@ -428,6 +555,7 @@ pub const AppSettings = struct {
     window: WindowSettings = .{},
     performance: PerformanceSettings = .{},
     acp: AcpSettings = .{},
+    tts: TtsSettings = .{},
     web: WebSettings = .{},
 
     pub fn default() AppSettings {
@@ -460,6 +588,15 @@ pub const AppSettings = struct {
 
         self.acp.command_len = @min(self.acp.command_len, path_capacity);
         self.acp.cwd_len = @min(self.acp.cwd_len, path_capacity);
+
+        self.tts.url_len = @min(self.tts.url_len, path_capacity);
+        self.tts.api_key_len = @min(self.tts.api_key_len, path_capacity);
+        self.tts.model_len = @min(self.tts.model_len, tts_field_capacity);
+        self.tts.voice_len = @min(self.tts.voice_len, tts_field_capacity);
+        self.tts.language_len = @min(self.tts.language_len, tts_lang_capacity);
+        self.tts.instructions_len = @min(self.tts.instructions_len, path_capacity);
+        self.tts.speed = avatar.clampRange(self.tts.speed, 0.25, 4.0);
+        self.tts.volume = avatar.clampRange(self.tts.volume, 0.0, 2.0);
 
         self.web.host_len = @min(self.web.host_len, host_capacity);
         if (std.mem.trim(u8, self.web.host(), " \t\r\n").len == 0) {
@@ -541,6 +678,19 @@ pub const AppSettings = struct {
         try toml.writeStringField(w, "command", copy.acp.command());
         try toml.writeStringField(w, "cwd", copy.acp.cwd());
         try toml.writeBoolField(w, "auto_approve_readonly", copy.acp.auto_approve_readonly);
+        try w.writeByte('\n');
+
+        try toml.writeSection(w, "tts");
+        try toml.writeBoolField(w, "enabled", copy.tts.enabled);
+        try toml.writeStringField(w, "protocol", @tagName(copy.tts.protocol));
+        try toml.writeStringField(w, "url", copy.tts.url());
+        try toml.writeStringField(w, "api_key", copy.tts.apiKey());
+        try toml.writeStringField(w, "model", copy.tts.model());
+        try toml.writeStringField(w, "voice", copy.tts.voice());
+        try toml.writeStringField(w, "language", copy.tts.language());
+        try toml.writeStringField(w, "instructions", copy.tts.instructions());
+        try toml.writeFloatField(w, "speed", copy.tts.speed);
+        try toml.writeFloatField(w, "volume", copy.tts.volume);
         try w.writeByte('\n');
 
         try toml.writeSection(w, "web");
@@ -636,6 +786,18 @@ pub const AppSettings = struct {
             if (a.cwd) |c| next.acp.setCwd(c);
             if (a.auto_approve_readonly) |v| next.acp.auto_approve_readonly = v;
         }
+        if (patch.tts) |t| {
+            if (t.enabled) |v| next.tts.enabled = v;
+            if (t.protocol) |v| next.tts.protocol = v;
+            if (t.url) |v| next.tts.setUrl(v);
+            if (t.api_key) |v| next.tts.setApiKey(v);
+            if (t.model) |v| next.tts.setModel(v);
+            if (t.voice) |v| next.tts.setVoice(v);
+            if (t.language) |v| next.tts.setLanguage(v);
+            if (t.instructions) |v| next.tts.setInstructions(v);
+            if (t.speed) |v| next.tts.speed = try ensureFiniteF32(v, diag);
+            if (t.volume) |v| next.tts.volume = try ensureFiniteF32(v, diag);
+        }
         if (patch.web) |wb| {
             if (wb.host) |h| next.web.setHost(h);
             if (wb.port) |v| next.web.port = v;
@@ -720,6 +882,18 @@ pub const AppSettings = struct {
                 .cwd = copy.acp.cwd(),
                 .auto_approve_readonly = copy.acp.auto_approve_readonly,
             },
+            .tts = .{
+                .enabled = copy.tts.enabled,
+                .protocol = @tagName(copy.tts.protocol),
+                .url = copy.tts.url(),
+                .api_key = copy.tts.apiKey(),
+                .model = copy.tts.model(),
+                .voice = copy.tts.voice(),
+                .language = copy.tts.language(),
+                .instructions = copy.tts.instructions(),
+                .speed = copy.tts.speed,
+                .volume = copy.tts.volume,
+            },
             .web = .{
                 .host = copy.web.host(),
                 .port = copy.web.port,
@@ -792,6 +966,20 @@ pub const AppSettings = struct {
             if (a.command) |c| next.acp.setCommand(c);
             if (a.cwd) |c| next.acp.setCwd(c);
             if (a.auto_approve_readonly) |v| next.acp.auto_approve_readonly = v;
+        }
+        if (patch.tts) |t| {
+            if (t.enabled) |v| next.tts.enabled = v;
+            if (t.protocol) |pr| {
+                next.tts.protocol = std.meta.stringToEnum(TtsProtocol, pr) orelse return error.InvalidEnumValue;
+            }
+            if (t.url) |v| next.tts.setUrl(v);
+            if (t.api_key) |v| next.tts.setApiKey(v);
+            if (t.model) |v| next.tts.setModel(v);
+            if (t.voice) |v| next.tts.setVoice(v);
+            if (t.language) |v| next.tts.setLanguage(v);
+            if (t.instructions) |v| next.tts.setInstructions(v);
+            if (t.speed) |v| next.tts.speed = v;
+            if (t.volume) |v| next.tts.volume = v;
         }
         if (patch.web) |wb| {
             if (wb.host) |h| next.web.setHost(h);
@@ -1316,6 +1504,10 @@ test "settings toml and json serialization roundtrip cleanly" {
             s.motion.magic_profile = smith.value(MagicProfile);
             s.acp.enabled = smith.value(bool);
             s.acp.protocol = smith.value(AcpProtocolPreference);
+            s.tts.enabled = smith.value(bool);
+            s.tts.protocol = smith.value(TtsProtocol);
+            s.tts.speed = 0.5 + @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 200))) / 100.0;
+            s.tts.volume = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 150))) / 100.0;
             s.window.always_on_top = smith.value(bool);
             s.window.click_through = smith.value(bool);
             s.performance.active_fps = smith.valueRangeAtMost(u16, 20, 144);
@@ -1326,9 +1518,15 @@ test "settings toml and json serialization roundtrip cleanly" {
             var path_buf: [32]u8 = undefined;
             var cmd_buf: [32]u8 = undefined;
             var sdl_buf: [24]u8 = undefined;
+            var tts_url_buf: [32]u8 = undefined;
+            var tts_voice_buf: [20]u8 = undefined;
             s.model.setModelPath(safeWord(smith, &path_buf));
             s.acp.setCommand(safeWord(smith, &cmd_buf));
             s.window.setSdlPath(safeWord(smith, &sdl_buf));
+            s.tts.setUrl(safeWord(smith, &tts_url_buf));
+            s.tts.setVoice(safeWord(smith, &tts_voice_buf));
+            s.tts.setModel("tts-1");
+            s.tts.setLanguage("en-US");
             s.sanitize();
 
             const toml_bytes = try s.toTomlAlloc(gpa);
@@ -1340,6 +1538,14 @@ test "settings toml and json serialization roundtrip cleanly" {
             try std.testing.expectEqual(s.motion.magic_profile, toml_round.motion.magic_profile);
             try std.testing.expectEqual(s.acp.enabled, toml_round.acp.enabled);
             try std.testing.expectEqual(s.acp.protocol, toml_round.acp.protocol);
+            try std.testing.expectEqual(s.tts.enabled, toml_round.tts.enabled);
+            try std.testing.expectEqual(s.tts.protocol, toml_round.tts.protocol);
+            try std.testing.expectEqualStrings(s.tts.url(), toml_round.tts.url());
+            try std.testing.expectEqualStrings(s.tts.voice(), toml_round.tts.voice());
+            try std.testing.expectEqualStrings(s.tts.model(), toml_round.tts.model());
+            try std.testing.expectEqualStrings(s.tts.language(), toml_round.tts.language());
+            try std.testing.expect(@abs(s.tts.speed - toml_round.tts.speed) < 0.01);
+            try std.testing.expect(@abs(s.tts.volume - toml_round.tts.volume) < 0.01);
             try std.testing.expectEqual(s.window.always_on_top, toml_round.window.always_on_top);
             try std.testing.expectEqual(s.window.click_through, toml_round.window.click_through);
             try std.testing.expectEqual(s.performance.active_fps, toml_round.performance.active_fps);
@@ -1355,6 +1561,8 @@ test "settings toml and json serialization roundtrip cleanly" {
             const json_round = try AppSettings.fromJsonSlice(gpa, json);
             try std.testing.expectEqual(s.model.kind, json_round.model.kind);
             try std.testing.expectEqual(s.web.port, json_round.web.port);
+            try std.testing.expectEqual(s.tts.protocol, json_round.tts.protocol);
+            try std.testing.expectEqualStrings(s.tts.voice(), json_round.tts.voice());
             try std.testing.expectEqualStrings(s.acp.command(), json_round.acp.command());
         }
     }.property, .{});

@@ -68,6 +68,7 @@ pub const PuppetRuntime = struct {
     settings: core.settings.AppSettings,
     acp_engine: acp.AcpEngine = .{},
     cadence: lipsync.cadence.CadenceGenerator,
+    playback: audio.player.PlaybackTimeline,
     magic: motion.live2d_driver.MagicLive2dDriver,
     live2d_avatar: live2d.Live2dAvatar,
     vrm_avatar: vrm.backend.VrmAvatar,
@@ -113,6 +114,7 @@ pub const PuppetRuntime = struct {
                 .auto_approve_readonly = settings.acp.auto_approve_readonly,
             },
             .cadence = lipsync.cadence.CadenceGenerator.fromMotionSettings(settings.motion),
+            .playback = audio.player.PlaybackTimeline.fromMotionSettings(settings.motion),
             .magic = drv,
             .live2d_avatar = l2d,
             .vrm_avatar = vrm_av,
@@ -141,6 +143,7 @@ pub const PuppetRuntime = struct {
     }
 
     pub fn deinit(self: *PuppetRuntime) void {
+        self.playback.deinit(self.gpa);
         self.vrm_avatar.deinit();
         self.live2d_avatar.deinit();
         self.acp_engine.deinit(self.gpa);
@@ -153,6 +156,25 @@ pub const PuppetRuntime = struct {
     pub fn resetAcpState(self: *PuppetRuntime) void {
         self.acp_engine.reset(self.gpa);
         self.acp_engine.auto_approve_readonly = self.settings.acp.auto_approve_readonly;
+        self.cadence.reset();
+        self.playback.clear(self.gpa);
+    }
+
+    pub fn enqueueAudioClip(self: *PuppetRuntime, clip: audio.pcm.DecodedAudio) !void {
+        self.cadence.reset();
+        try self.playback.enqueueClip(self.gpa, clip);
+    }
+
+    pub fn clearAudioPlayback(self: *PuppetRuntime) void {
+        self.playback.clear(self.gpa);
+    }
+
+    pub fn takeNewlyStartedAudioClip(self: *PuppetRuntime) ?audio.player.StartedClip {
+        return self.playback.takeNewlyStartedClip();
+    }
+
+    pub fn isAudioPlaying(self: *const PuppetRuntime) bool {
+        return self.playback.isActive();
     }
 
     pub fn applySettings(self: *PuppetRuntime, next: core.settings.AppSettings) void {
@@ -176,6 +198,7 @@ pub const PuppetRuntime = struct {
             .cap = clean.motion.lipsync_cap,
             .gain = clean.motion.lipsync_gain,
         });
+        self.playback.applyMotionSettings(clean.motion);
         const cubism_path = clean.model.cubismLibPath();
         if (cubism_path.len > 0) {
             _ = self.live2d_avatar.tryLoadCubismCore(cubism_path);
@@ -385,11 +408,17 @@ pub const PuppetRuntime = struct {
         now_ms: u64,
     ) !acp.IngestOutput {
         const out = try self.acp_engine.ingestLine(self.gpa, raw_line);
-        if (out.speech_delta.len > 0) {
+        if (out.cancelled) {
+            self.cadence.reset();
+            self.playback.clear(self.gpa);
+        } else if (out.audio_base64.len > 0) {
+            self.cadence.reset();
+        } else if (out.speech_delta.len > 0 and !out.turn_received_audio and !self.settings.tts.enabled) {
             self.cadence.pushText(out.speech_delta);
         }
-        self.pacer.setExternalActive(out.wake_active, now_ms);
-        if (out.wake_active) {
+        const keep_awake = out.wake_active or self.playback.isActive();
+        self.pacer.setExternalActive(keep_awake, now_ms);
+        if (keep_awake) {
             self.pacer.markActivity(now_ms);
         }
         return out;
@@ -412,12 +441,23 @@ pub const PuppetRuntime = struct {
         const dt = if (std.math.isFinite(dt_raw) and dt_raw > 0.0) @min(dt_raw, 0.25) else (1.0 / 60.0);
         self.last_step_ms = now_ms;
 
-        const vowels = if (self.settings.motion.lipsync_enabled)
-            self.cadence.update(dt)
+        const audio_active = self.playback.isActive();
+        const audio_step = if (audio_active)
+            self.playback.step(self.gpa, dt)
         else
-            core.avatar.VowelWeights{};
+            audio.player.PlaybackStep{};
+        const vowels = if (!self.settings.motion.lipsync_enabled)
+            core.avatar.VowelWeights{}
+        else if (audio_active)
+            audio_step.vowels
+        else
+            self.cadence.update(dt);
         const speaking = self.settings.motion.lipsync_enabled and
-            (self.cadence.isSpeaking() or self.acp_engine.speech_active);
+            (if (audio_active) audio_step.speaking else (self.cadence.isSpeaking() or self.acp_engine.speech_active));
+
+        if (audio_active) {
+            self.pacer.markActivity(now_ms);
+        }
 
         const mapper_snap = self.acp_engine.snapshot();
         const headpat_active = self.headpat.step(self.hovering_head, dt);
@@ -502,6 +542,21 @@ test "PuppetRuntime integrates ACP v1/v2 updates, cadence lip-sync, avatar pose,
             try std.testing.expect(snap_idle.pose.isFinite());
             try std.testing.expectEqual(desktop.frame_pacer.Mode.idle, snap_idle.pacer_mode);
             try std.testing.expectEqual(cfg.performance.idle_fps, snap_idle.target_fps);
+
+            const audio_samples = try gpa.alloc(f32, 3200);
+            for (audio_samples, 0..) |*slot, idx| {
+                const t = @as(f32, @floatFromInt(idx)) / 16000.0;
+                slot.* = 0.35 * (@sin(2.0 * std.math.pi * 780.0 * t) + @sin(2.0 * std.math.pi * 1150.0 * t));
+            }
+            try rt.enqueueAudioClip(.{
+                .sample_rate = 16000,
+                .channels = 1,
+                .samples = audio_samples,
+            });
+            try std.testing.expect(rt.isAudioPlaying());
+            const snap_audio = try rt.step(0.032, 6032, .{});
+            try std.testing.expect(snap_audio.pose.isFinite());
+            try std.testing.expect(snap_audio.pose.mouth_open > 0.01);
         }
     }.property, .{});
 }

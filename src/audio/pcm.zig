@@ -249,15 +249,10 @@ pub fn encodeWavFloat32Alloc(
 
 pub fn decodeWavMonoAlloc(gpa: std.mem.Allocator, wav_bytes: []const u8) !DecodedAudio {
     const info = try parseWav(wav_bytes);
-    if (info.audio_format != 1 or info.bits_per_sample != 16) {
-        if (!(info.audio_format == 3 and info.bits_per_sample == 32)) {
-            return error.UnsupportedAudioFormat;
-        }
-    }
     const ch: usize = @intCast(info.channels);
     const bytes_per_sample: usize = @as(usize, info.bits_per_sample) / 8;
     const stride = @max(@as(usize, info.block_align), ch * bytes_per_sample);
-    if (stride == 0) return error.InvalidFmtChunk;
+    if (stride == 0 or bytes_per_sample == 0) return error.InvalidFmtChunk;
     const frames = info.data.len / stride;
     const out = try gpa.alloc(f32, frames);
     errdefer gpa.free(out);
@@ -268,14 +263,24 @@ pub fn decodeWavMonoAlloc(gpa: std.mem.Allocator, wav_bytes: []const u8) !Decode
         var sum: f32 = 0.0;
         for (0..ch) |c_idx| {
             const off = base + c_idx * bytes_per_sample;
-            const s: f32 = if (info.audio_format == 1) blk: {
-                const raw = std.mem.readInt(i16, info.data[off..][0..2], .little);
-                break :blk @as(f32, @floatFromInt(raw)) / 32768.0;
-            } else blk: {
+            const s: f32 = if (info.audio_format == 1) switch (info.bits_per_sample) {
+                8 => (@as(f32, @floatFromInt(info.data[off])) - 128.0) / 128.0,
+                16 => @as(f32, @floatFromInt(std.mem.readInt(i16, info.data[off..][0..2], .little))) / 32768.0,
+                24 => blk: {
+                    const b0: u32 = info.data[off];
+                    const b1: u32 = info.data[off + 1];
+                    const b2: u32 = info.data[off + 2];
+                    const raw_u24: u24 = @intCast(b0 | (b1 << 8) | (b2 << 16));
+                    const raw_i24: i24 = @bitCast(raw_u24);
+                    break :blk @as(f32, @floatFromInt(raw_i24)) / 8388608.0;
+                },
+                32 => @as(f32, @floatFromInt(std.mem.readInt(i32, info.data[off..][0..4], .little))) / 2147483648.0,
+                else => return error.UnsupportedAudioFormat,
+            } else if (info.audio_format == 3 and info.bits_per_sample == 32) blk: {
                 const bits = std.mem.readInt(u32, info.data[off..][0..4], .little);
                 const val: f32 = @bitCast(bits);
                 break :blk if (std.math.isFinite(val)) clampRange(val, -1.0, 1.0) else 0.0;
-            };
+            } else return error.UnsupportedAudioFormat;
             sum += s;
         }
         out[f_idx] = sum * inv_ch;
@@ -283,9 +288,220 @@ pub fn decodeWavMonoAlloc(gpa: std.mem.Allocator, wav_bytes: []const u8) !Decode
 
     return .{
         .sample_rate = info.sample_rate,
-        .channels = info.channels,
+        .channels = 1,
         .samples = out,
     };
+}
+
+pub const PcmFormatHint = struct {
+    sample_rate: u32 = 24000,
+    channels: u16 = 1,
+    big_endian: bool = false,
+};
+
+pub fn parsePcmMimeParams(mime_type: []const u8) PcmFormatHint {
+    var hint: PcmFormatHint = .{};
+    var it = std.mem.splitScalar(u8, mime_type, ';');
+    if (it.next()) |media| {
+        const trimmed_media = std.mem.trim(u8, media, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed_media, "audio/l16")) {
+            hint.big_endian = true;
+        }
+    }
+    while (it.next()) |param| {
+        const trimmed = std.mem.trim(u8, param, " \t\r\n");
+        const eq = std.mem.indexOfScalar(u8, trimmed, '=') orelse continue;
+        const key = std.mem.trim(u8, trimmed[0..eq], " \t");
+        const val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t\"'");
+        if (std.ascii.eqlIgnoreCase(key, "rate") or std.ascii.eqlIgnoreCase(key, "sample_rate")) {
+            if (std.fmt.parseInt(u32, val, 10)) |rate| {
+                if (rate >= 8000 and rate <= 192000) hint.sample_rate = rate;
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "channels")) {
+            if (std.fmt.parseInt(u16, val, 10)) |ch| {
+                if (ch >= 1 and ch <= 8) hint.channels = ch;
+            } else |_| {}
+        } else if (std.ascii.eqlIgnoreCase(key, "endian")) {
+            if (std.ascii.eqlIgnoreCase(val, "little") or std.ascii.eqlIgnoreCase(val, "le")) {
+                hint.big_endian = false;
+            } else if (std.ascii.eqlIgnoreCase(val, "big") or std.ascii.eqlIgnoreCase(val, "be")) {
+                hint.big_endian = true;
+            }
+        }
+    }
+    return hint;
+}
+
+pub fn decodePcm16MonoAlloc(
+    gpa: std.mem.Allocator,
+    pcm_bytes: []const u8,
+    sample_rate: u32,
+    channels: u16,
+    big_endian: bool,
+) !DecodedAudio {
+    if (sample_rate == 0 or channels == 0) return error.InvalidFmtChunk;
+    const ch: usize = @intCast(channels);
+    const frame_bytes = ch * 2;
+    const frames = pcm_bytes.len / frame_bytes;
+    const out = try gpa.alloc(f32, frames);
+    errdefer gpa.free(out);
+
+    const inv_ch: f32 = 1.0 / @as(f32, @floatFromInt(ch));
+    for (0..frames) |f_idx| {
+        const base = f_idx * frame_bytes;
+        var sum: f32 = 0.0;
+        for (0..ch) |c_idx| {
+            const off = base + c_idx * 2;
+            const raw = std.mem.readInt(i16, pcm_bytes[off..][0..2], if (big_endian) .big else .little);
+            sum += @as(f32, @floatFromInt(raw)) / 32768.0;
+        }
+        out[f_idx] = sum * inv_ch;
+    }
+
+    return .{
+        .sample_rate = sample_rate,
+        .channels = 1,
+        .samples = out,
+    };
+}
+
+fn isRawPcmMime(mime_type: []const u8) bool {
+    const semi = std.mem.indexOfScalar(u8, mime_type, ';') orelse mime_type.len;
+    const base = std.mem.trim(u8, mime_type[0..semi], " \t\r\n");
+    return std.ascii.eqlIgnoreCase(base, "audio/pcm") or
+        std.ascii.eqlIgnoreCase(base, "audio/x-pcm") or
+        std.ascii.eqlIgnoreCase(base, "audio/l16") or
+        std.ascii.eqlIgnoreCase(base, "audio/raw");
+}
+
+fn transcodeToWavViaFfmpegAlloc(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    bytes: []const u8,
+) ![]u8 {
+    const argv = [_][]const u8{
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-f",
+        "wav",
+        "-acodec",
+        "pcm_s16le",
+        "-ac",
+        "1",
+        "-ar",
+        "24000",
+        "pipe:1",
+    };
+    var child = std.process.spawn(io, .{
+        .argv = &argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch return error.UnsupportedAudioFormat;
+    errdefer child.kill(io);
+
+    const WriterCtx = struct {
+        io: std.Io,
+        file: std.Io.File,
+        data: []const u8,
+        fn run(ctx: *@This()) void {
+            defer ctx.file.close(ctx.io);
+            var wbuf: [8192]u8 = undefined;
+            var fw = ctx.file.writerStreaming(ctx.io, &wbuf);
+            fw.interface.writeAll(ctx.data) catch return;
+            fw.interface.flush() catch {};
+        }
+    };
+
+    var writer_ctx: WriterCtx = .{
+        .io = io,
+        .file = child.stdin orelse return error.UnsupportedAudioFormat,
+        .data = bytes,
+    };
+    child.stdin = null;
+    const writer_thread = std.Thread.spawn(.{}, WriterCtx.run, .{&writer_ctx}) catch {
+        writer_ctx.file.close(io);
+        return error.UnsupportedAudioFormat;
+    };
+    defer writer_thread.join();
+
+    const stdout_file = child.stdout orelse return error.UnsupportedAudioFormat;
+    var rbuf: [8192]u8 = undefined;
+    var fr = stdout_file.readerStreaming(io, &rbuf);
+    const wav_bytes = fr.interface.allocRemaining(gpa, .limited(32 * 1024 * 1024)) catch {
+        return error.UnsupportedAudioFormat;
+    };
+    errdefer gpa.free(wav_bytes);
+
+    const term = child.wait(io) catch return error.UnsupportedAudioFormat;
+    switch (term) {
+        .exited => |code| if (code != 0) return error.UnsupportedAudioFormat,
+        else => return error.UnsupportedAudioFormat,
+    }
+    return wav_bytes;
+}
+
+pub fn decodeAudioBytesAlloc(
+    gpa: std.mem.Allocator,
+    io: ?std.Io,
+    bytes: []const u8,
+    mime_type: []const u8,
+) !DecodedAudio {
+    if (bytes.len == 0) return error.InvalidHeader;
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WAVE")) {
+        return decodeWavMonoAlloc(gpa, bytes);
+    }
+    if (isRawPcmMime(mime_type)) {
+        const hint = parsePcmMimeParams(mime_type);
+        return decodePcm16MonoAlloc(gpa, bytes, hint.sample_rate, hint.channels, hint.big_endian);
+    }
+    if (io) |active_io| {
+        const wav = try transcodeToWavViaFfmpegAlloc(gpa, active_io, bytes);
+        defer gpa.free(wav);
+        return decodeWavMonoAlloc(gpa, wav);
+    }
+    return error.UnsupportedAudioFormat;
+}
+
+pub fn decodeBase64AudioAlloc(
+    gpa: std.mem.Allocator,
+    io: ?std.Io,
+    base64_raw: []const u8,
+    mime_type: []const u8,
+) !DecodedAudio {
+    var payload = std.mem.trim(u8, base64_raw, " \t\r\n");
+    var effective_mime = mime_type;
+    if (std.mem.startsWith(u8, payload, "data:")) {
+        if (std.mem.indexOfScalar(u8, payload, ',')) |comma| {
+            const meta = payload[5..comma];
+            const semi = std.mem.indexOfScalar(u8, meta, ';') orelse meta.len;
+            if (effective_mime.len == 0 and semi > 0) {
+                effective_mime = meta[0..semi];
+            }
+            payload = payload[comma + 1 ..];
+        }
+    }
+
+    var clean: std.ArrayList(u8) = .empty;
+    defer clean.deinit(gpa);
+    try clean.ensureTotalCapacity(gpa, payload.len);
+    for (payload) |ch| {
+        if (!std.ascii.isWhitespace(ch)) {
+            clean.appendAssumeCapacity(ch);
+        }
+    }
+    if (clean.items.len == 0) return error.InvalidHeader;
+
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = try decoder.calcSizeForSlice(clean.items);
+    const decoded_bytes = try gpa.alloc(u8, decoded_len);
+    defer gpa.free(decoded_bytes);
+    try decoder.decode(decoded_bytes, clean.items);
+    return decodeAudioBytesAlloc(gpa, io, decoded_bytes, effective_mime);
 }
 
 pub fn frameRms(samples: []const f32) f32 {
@@ -543,6 +759,46 @@ test "extractFrameFeatures produces finite bounded features and separates synthe
                 5 => try std.testing.expect(feats.raw_visemes.s > feats.raw_visemes.a and feats.raw_visemes.s > feats.raw_visemes.o),
                 else => try std.testing.expectEqual(@as(f32, 0.0), feats.volume),
             }
+        }
+    }.property, .{});
+}
+
+test "decodeBase64AudioAlloc and raw PCM mime decoding preserve samples cleanly" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const len: usize = smith.valueRangeAtMost(u8, 4, 48);
+            const samples = try gpa.alloc(f32, len);
+            defer gpa.free(samples);
+            for (samples) |*slot| {
+                slot.* = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -24000, 24000))) / 32768.0;
+            }
+
+            const wav = try encodeWavFloat32Alloc(gpa, samples, 24000, 1);
+            defer gpa.free(wav);
+
+            const enc_len = std.base64.standard.Encoder.calcSize(wav.len);
+            const b64 = try gpa.alloc(u8, enc_len);
+            defer gpa.free(b64);
+            _ = std.base64.standard.Encoder.encode(b64, wav);
+
+            const maybe_uri = if (smith.value(bool))
+                try std.fmt.allocPrint(gpa, "data:audio/wav;base64,{s}\n", .{b64})
+            else
+                try gpa.dupe(u8, b64);
+            defer gpa.free(maybe_uri);
+
+            var decoded = try decodeBase64AudioAlloc(gpa, null, maybe_uri, "audio/wav");
+            defer decoded.deinit(gpa);
+            try std.testing.expectEqual(@as(u32, 24000), decoded.sample_rate);
+            try std.testing.expectEqual(len, decoded.samples.len);
+
+            const raw_pcm = try float32ToPcm16Alloc(gpa, samples);
+            defer gpa.free(raw_pcm);
+            var pcm_dec = try decodeAudioBytesAlloc(gpa, null, raw_pcm, "audio/pcm;rate=16000;channels=1");
+            defer pcm_dec.deinit(gpa);
+            try std.testing.expectEqual(@as(u32, 16000), pcm_dec.sample_rate);
+            try std.testing.expectEqual(len, pcm_dec.samples.len);
         }
     }.property, .{});
 }

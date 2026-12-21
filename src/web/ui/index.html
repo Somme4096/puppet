@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>puppet</title>
-  <link rel="stylesheet" href="/styles.css?v=9" />
+  <link rel="stylesheet" href="/styles.css?v=10" />
 </head>
 <body>
   <main class="sheet">
@@ -168,6 +168,102 @@
           </div>
         </div>
       </details>
+
+      <details class="callout">
+        <summary class="callout-head">
+          <span class="callout-title"><span class="callout-num">6.</span> TTS</span>
+          <span class="callout-chevron" aria-hidden="true"></span>
+        </summary>
+        <div class="callout-body">
+          <div class="rows">
+            <label class="row row-toggle">
+              <span class="row-label">Enable TTS</span>
+              <input type="checkbox" class="switch" data-bool="tts.enabled" />
+            </label>
+
+            <div class="row">
+              <label class="row-label" for="sel-tts-protocol">API Type</label>
+              <div class="row-control">
+                <select id="sel-tts-protocol" class="select-input text-input-wide" data-str="tts.protocol">
+                  <option value="openai">OpenAI-Compatible</option>
+                  <option value="elevenlabs">ElevenLabs</option>
+                  <option value="azure">Azure Speech</option>
+                  <option value="google">Google Cloud TTS</option>
+                  <option value="voicevox">VOICEVOX / AivisSpeech</option>
+                  <option value="fish_audio">Fish Audio</option>
+                  <option value="cartesia">Cartesia</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-tts-url">API URL</label>
+              <div class="row-control">
+                <input id="inp-tts-url" type="text" class="text-input text-input-wide" data-str="tts.url" placeholder="https://api.openai.com/v1" />
+              </div>
+            </div>
+
+            <div class="row" data-tts-protocols="openai,elevenlabs,azure,google,voicevox,fish_audio,cartesia">
+              <label class="row-label" for="inp-tts-api-key" id="lbl-tts-api-key">API Key</label>
+              <div class="row-control">
+                <input id="inp-tts-api-key" type="password" autocomplete="off" class="text-input text-input-wide" data-str="tts.api_key" placeholder="sk-..." />
+              </div>
+            </div>
+
+            <div class="row" data-tts-protocols="openai,elevenlabs,fish_audio,cartesia">
+              <label class="row-label" for="inp-tts-model">Model</label>
+              <div class="row-control">
+                <input id="inp-tts-model" type="text" class="text-input text-input-wide" data-str="tts.model" placeholder="tts-1" />
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-tts-voice" id="lbl-tts-voice">Voice</label>
+              <div class="row-control">
+                <input id="inp-tts-voice" type="text" class="text-input text-input-wide" data-str="tts.voice" placeholder="alloy" />
+              </div>
+            </div>
+
+            <div class="row" data-tts-protocols="azure,google,cartesia">
+              <label class="row-label" for="inp-tts-language">Language</label>
+              <div class="row-control">
+                <input id="inp-tts-language" type="text" class="text-input text-input-wide" data-str="tts.language" placeholder="en-US" />
+              </div>
+            </div>
+
+            <div class="row" data-tts-protocols="openai">
+              <label class="row-label" for="inp-tts-instructions">Instructions</label>
+              <div class="row-control">
+                <input id="inp-tts-instructions" type="text" class="text-input text-input-wide" data-str="tts.instructions" placeholder="Optional style instructions" />
+              </div>
+            </div>
+
+            <div class="row" data-tts-protocols="openai,azure,google,voicevox">
+              <label class="row-label" for="inp-tts-speed">Speed</label>
+              <div class="row-control">
+                <input id="inp-tts-speed" type="range" min="0.25" max="4.0" step="0.05" data-num="tts.speed" />
+                <output class="row-value" id="out-tts-speed">1.00</output>
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-tts-volume">Volume</label>
+              <div class="row-control">
+                <input id="inp-tts-volume" type="range" min="0.00" max="2.00" step="0.05" data-num="tts.volume" />
+                <output class="row-value" id="out-tts-volume">1.00</output>
+              </div>
+            </div>
+
+            <div class="row">
+              <label class="row-label" for="inp-tts-test">Test Voice</label>
+              <div class="row-control">
+                <input id="inp-tts-test" type="text" class="text-input text-input-wide" placeholder="Hello! Testing puppet voice output." />
+                <button type="button" class="btn" id="act-tts-test">Test</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
 
     <div class="bottom-bar">
@@ -178,6 +274,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=3"></script>
+  <script type="module" src="/app.js?v=4"></script>
 </body>
 </html>

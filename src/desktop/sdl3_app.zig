@@ -711,6 +711,9 @@ pub const DesktopApp = struct {
     settings_changed: bool = false,
     force_render: bool = true,
     last_step_ms: u64 = 0,
+    audio_inited: bool = false,
+    audio_stream: ?*abi.SDL_AudioStream = null,
+    audio_sample_rate: u32 = 0,
     config: RunnerConfig,
 
     pub fn init(
@@ -885,7 +888,75 @@ pub const DesktopApp = struct {
         return if (len > 0) self.video_driver_buf[0..len] else "unknown";
     }
 
+    pub fn playAudioSamples(self: *DesktopApp, sample_rate: u32, samples: []const f32, volume: f32) void {
+        if (sample_rate == 0 or samples.len == 0) return;
+        const open_fn = self.lib.audio.SDL_OpenAudioDeviceStream orelse return;
+        const put_fn = self.lib.audio.SDL_PutAudioStreamData orelse return;
+        const resume_fn = self.lib.audio.SDL_ResumeAudioStreamDevice orelse return;
+
+        if (!self.audio_inited) {
+            if (self.lib.audio.SDL_InitSubSystem) |init_sub| {
+                self.audio_inited = init_sub(abi.SDL_INIT_AUDIO);
+            } else {
+                self.audio_inited = true;
+            }
+            if (!self.audio_inited) return;
+        }
+
+        const spec: abi.SDL_AudioSpec = .{
+            .format = abi.SDL_AUDIO_F32,
+            .channels = 1,
+            .freq = @intCast(sample_rate),
+        };
+
+        if (self.audio_stream == null) {
+            self.audio_stream = open_fn(abi.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null);
+            self.audio_sample_rate = if (self.audio_stream != null) sample_rate else 0;
+        } else if (self.audio_sample_rate != sample_rate) {
+            if (self.lib.audio.SDL_SetAudioStreamFormat) |set_fmt| {
+                if (set_fmt(self.audio_stream.?, &spec, null)) {
+                    self.audio_sample_rate = sample_rate;
+                }
+            }
+        }
+
+        const stream = self.audio_stream orelse return;
+        if (self.lib.audio.SDL_SetAudioStreamGain) |set_gain| {
+            _ = set_gain(stream, core.avatar.clampRange(volume, 0.0, 2.0));
+        }
+
+        const max_chunk_samples: usize = 65536;
+        var offset: usize = 0;
+        while (offset < samples.len) {
+            const count = @min(max_chunk_samples, samples.len - offset);
+            const byte_len: c_int = @intCast(count * @sizeOf(f32));
+            _ = put_fn(stream, @ptrCast(samples[offset..].ptr), byte_len);
+            offset += count;
+        }
+        _ = resume_fn(stream);
+    }
+
+    pub fn setAudioVolume(self: *DesktopApp, volume: f32) void {
+        const stream = self.audio_stream orelse return;
+        if (self.lib.audio.SDL_SetAudioStreamGain) |set_gain| {
+            _ = set_gain(stream, core.avatar.clampRange(volume, 0.0, 2.0));
+        }
+    }
+
+    pub fn clearAudioPlayback(self: *DesktopApp) void {
+        const stream = self.audio_stream orelse return;
+        if (self.lib.audio.SDL_ClearAudioStream) |clear_fn| {
+            _ = clear_fn(stream);
+        }
+    }
+
     pub fn deinit(self: *DesktopApp) void {
+        if (self.audio_stream) |stream| {
+            if (self.lib.audio.SDL_DestroyAudioStream) |destroy_fn| {
+                destroy_fn(stream);
+            }
+            self.audio_stream = null;
+        }
         self.click_through_ctrl.deinit();
         self.destroyOffscreenTargets();
         self.clearLive2dTextures();

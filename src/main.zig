@@ -681,6 +681,21 @@ fn runDesktop(
         drained_lines.deinit(gpa);
     }
 
+    var speech_chunker: puppet.audio.tts.SpeechChunker = .{};
+    defer speech_chunker.deinit(gpa);
+    var speech_sentences: std.ArrayList([]u8) = .empty;
+    defer {
+        for (speech_sentences.items) |s| gpa.free(s);
+        speech_sentences.deinit(gpa);
+    }
+    var ready_clips: std.ArrayList(puppet.audio.pcm.DecodedAudio) = .empty;
+    defer {
+        for (ready_clips.items) |*c| c.deinit(gpa);
+        ready_clips.deinit(gpa);
+    }
+    const speech_worker = try puppet.audio.tts.SpeechWorker.init(gpa, io);
+    defer speech_worker.deinit();
+
     var vrm_verts: std.ArrayList(puppet.desktop.sdl3_abi.SDL_Vertex) = .empty;
     defer vrm_verts.deinit(gpa);
     var vrm_indices: std.ArrayList(c_int) = .empty;
@@ -708,8 +723,29 @@ fn runDesktop(
             defer gpa.free(line);
             if (rt.ingestAcpLine(line, now_ticks)) |out| {
                 acp_runner.flushEngineReplies(&rt.acp_engine);
-                app.pacer.setExternalActive(out.wake_active, now_ticks);
-                if (out.wake_active) {
+                if (out.cancelled) {
+                    speech_chunker.clear();
+                    speech_worker.cancelAll();
+                    app.clearAudioPlayback();
+                } else if (out.audio_base64.len > 0) {
+                    speech_chunker.clear();
+                    speech_worker.enqueueDirectAudioBase64(out.audio_mime, out.audio_base64) catch {};
+                } else if (rt.settings.tts.enabled and !out.turn_received_audio) {
+                    if (out.speech_delta.len > 0) {
+                        speech_chunker.pushDelta(gpa, out.speech_delta, &speech_sentences) catch {};
+                    }
+                    if (out.turn_finished) {
+                        speech_chunker.flush(gpa, &speech_sentences) catch {};
+                    }
+                    for (speech_sentences.items) |sentence| {
+                        defer gpa.free(sentence);
+                        speech_worker.enqueueTts(rt.settings.tts, sentence) catch {};
+                    }
+                    speech_sentences.clearRetainingCapacity();
+                }
+                const keep_awake = out.wake_active or rt.isAudioPlaying();
+                app.pacer.setExternalActive(keep_awake, now_ticks);
+                if (keep_awake) {
                     app.pacer.markActivity(now_ticks);
                 }
             } else |_| {}
@@ -733,6 +769,9 @@ fn runDesktop(
         }
         if (actions.reset_acp) {
             rt.resetAcpState();
+            speech_chunker.clear();
+            speech_worker.cancelAll();
+            app.clearAudioPlayback();
             app.pacer.markActivity(now_ticks);
         }
 
@@ -752,6 +791,7 @@ fn runDesktop(
             rt.applySettings(next_settings);
             app.settings = rt.settings;
             app.applySettingsSync();
+            app.setAudioVolume(rt.settings.tts.volume);
             app.settings_changed = false;
             acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
@@ -802,6 +842,21 @@ fn runDesktop(
             app.requestImmediateRender();
             app.pacer.markActivity(now_ticks);
         }
+        const tts_test_text = actions.ttsTestText();
+        if (tts_test_text.len > 0) {
+            speech_worker.enqueueTts(rt.settings.tts, tts_test_text) catch {};
+            app.pacer.markActivity(now_ticks);
+        }
+
+        speech_worker.drainReadyClips(&ready_clips) catch {};
+        for (ready_clips.items) |clip| {
+            rt.enqueueAudioClip(clip) catch {};
+        }
+        ready_clips.clearRetainingCapacity();
+        if (rt.takeNewlyStartedAudioClip()) |started| {
+            app.playAudioSamples(started.sample_rate, started.samples, rt.settings.tts.volume);
+            app.pacer.markActivity(now_ticks);
+        }
 
         rt.setHeadHover(app.hovering_head);
         const snap = rt.step(dt, now_ticks, app.cursor_gaze) catch |err| {
@@ -817,6 +872,16 @@ fn runDesktop(
             );
             return error.FatalReported;
         };
+        if (rt.takeNewlyStartedAudioClip()) |started| {
+            app.playAudioSamples(started.sample_rate, started.samples, rt.settings.tts.volume);
+            app.pacer.markActivity(now_ticks);
+        }
+        if (rt.isAudioPlaying()) {
+            app.pacer.setExternalActive(true, now_ticks);
+            app.pacer.markActivity(now_ticks);
+        } else if (rt.acp_engine.activity == .idle) {
+            app.pacer.setExternalActive(false, now_ticks);
+        }
         const headpat_active = rt.isHeadpatActive();
         if (headpat_active != prev_headpat_active) {
             prev_headpat_active = headpat_active;

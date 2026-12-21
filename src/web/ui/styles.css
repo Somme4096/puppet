@@ -50,6 +50,7 @@ body {
 
 button,
 input,
+select,
 output {
   font-family: inherit;
 }
@@ -345,6 +346,10 @@ output {
   border-bottom: 0;
 }
 
+.row[hidden] {
+  display: none;
+}
+
 .row-toggle {
   cursor: pointer;
 }
@@ -386,7 +391,8 @@ output {
   }
 }
 
-.text-input {
+.text-input,
+.select-input {
   height: 30px;
   padding: 0 9px;
   border-radius: 6px;
@@ -398,6 +404,10 @@ output {
   outline: none;
 }
 
+.select-input {
+  cursor: pointer;
+}
+
 .text-input-wide {
   width: 100%;
   max-width: 320px;
@@ -407,7 +417,8 @@ output {
   color: var(--ink-muted);
 }
 
-.text-input:focus {
+.text-input:focus,
+.select-input:focus {
   border-color: var(--border-strong);
 }
 

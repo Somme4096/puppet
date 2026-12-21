@@ -409,8 +409,19 @@ pub const InitializeResponse = struct {
     }
 };
 
+pub const AudioContent = struct {
+    mime_type: []const u8,
+    data: []const u8,
+};
+
+pub const AgentMessageContent = struct {
+    text: ?[]const u8 = null,
+    audio: ?AudioContent = null,
+};
+
 pub const ContentBlock = union(enum) {
     text: []const u8,
+    audio: AudioContent,
     non_text: []const u8,
 
     pub fn parse(val: std.json.Value) !ContentBlock {
@@ -420,13 +431,25 @@ pub const ContentBlock = union(enum) {
         if (std.mem.eql(u8, kind, "text")) {
             return .{ .text = getRequiredString(obj, "text") orelse return error.MissingTextField };
         }
+        if (std.mem.eql(u8, kind, "audio")) {
+            if (parseAudioContent(obj)) |audio_blk| {
+                return .{ .audio = audio_blk };
+            }
+        }
         return .{ .non_text = kind };
     }
 
     pub fn textSlice(self: ContentBlock) ?[]const u8 {
         return switch (self) {
             .text => |t| t,
-            .non_text => null,
+            .audio, .non_text => null,
+        };
+    }
+
+    pub fn audioContent(self: ContentBlock) ?AudioContent {
+        return switch (self) {
+            .audio => |a| a,
+            .text, .non_text => null,
         };
     }
 };
@@ -561,7 +584,7 @@ pub const TerminalUpdatePayload = struct {
 
 pub const SessionUpdate = union(enum) {
     user_message,
-    agent_message_text: ?[]const u8,
+    agent_message: AgentMessageContent,
     agent_thought,
     state_update: StateUpdatePayload,
     tool_call: ToolCallPayload,
@@ -590,10 +613,13 @@ pub const SessionUpdate = union(enum) {
         }
         if (std.mem.eql(u8, tag, "agent_message_chunk")) {
             const block = try parseContentChunk(obj);
-            return .{ .agent_message_text = block.textSlice() };
+            return .{ .agent_message = .{
+                .text = block.textSlice(),
+                .audio = block.audioContent(),
+            } };
         }
         if (std.mem.eql(u8, tag, "agent_message")) {
-            return .{ .agent_message_text = try parseMessageUpsertFirstText(obj) };
+            return .{ .agent_message = try parseMessageUpsertContent(obj) };
         }
         if (std.mem.eql(u8, tag, "agent_thought_chunk")) {
             _ = try parseContentChunk(obj);
@@ -832,22 +858,59 @@ fn appendNewlineAlloc(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out;
 }
 
+fn parseAudioContent(obj: std.json.ObjectMap) ?AudioContent {
+    if (getOptionalString(obj, "data")) |data| {
+        if (data.len > 0) {
+            const mime = getOptionalString(obj, "mimeType") orelse
+                getOptionalString(obj, "mediaType") orelse
+                getOptionalString(obj, "mime_type") orelse
+                "audio/wav";
+            return .{ .mime_type = mime, .data = data };
+        }
+    }
+    if (obj.get("source")) |src_val| {
+        if (src_val == .object) {
+            if (getOptionalString(src_val.object, "data")) |data| {
+                if (data.len > 0) {
+                    const mime = getOptionalString(src_val.object, "mimeType") orelse
+                        getOptionalString(src_val.object, "mediaType") orelse
+                        getOptionalString(src_val.object, "media_type") orelse
+                        getOptionalString(src_val.object, "mime_type") orelse
+                        "audio/wav";
+                    return .{ .mime_type = mime, .data = data };
+                }
+            }
+        }
+    }
+    return null;
+}
+
 fn parseContentChunk(obj: std.json.ObjectMap) !ContentBlock {
     const content_val = obj.get("content") orelse return error.MissingContentField;
     return ContentBlock.parse(content_val);
 }
 
-fn parseMessageUpsertFirstText(obj: std.json.ObjectMap) !?[]const u8 {
+fn parseMessageUpsertContent(obj: std.json.ObjectMap) !AgentMessageContent {
     _ = getRequiredString(obj, "messageId") orelse return error.MissingMessageId;
+    var out: AgentMessageContent = .{};
     if (obj.get("content")) |cval| {
         if (cval == .array) {
             for (cval.array.items) |item| {
                 const blk = ContentBlock.parse(item) catch continue;
-                if (blk.textSlice()) |t| return t;
+                if (out.text == null) {
+                    if (blk.textSlice()) |t| out.text = t;
+                }
+                if (out.audio == null) {
+                    if (blk.audioContent()) |a| out.audio = a;
+                }
             }
         }
     }
-    return null;
+    return out;
+}
+
+fn parseMessageUpsertFirstText(obj: std.json.ObjectMap) !?[]const u8 {
+    return (try parseMessageUpsertContent(obj)).text;
 }
 
 fn parseToolCall(obj: std.json.ObjectMap, is_new: bool) !ToolCallPayload {
@@ -977,6 +1040,17 @@ test "protocol parses ACP v1/v2 initialize, session updates, permission requests
             defer upd_frame.deinit();
             const su = try UpdateSessionNotification.parse(upd_frame.frame.notification.params.?);
             try std.testing.expectEqualStrings("future_custom_tag", su.update.other);
+
+            const audio_upd = if (smith.value(bool))
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"audio\",\"mimeType\":\"audio/wav\",\"data\":\"UklGRg==\"}}}}"
+            else
+                "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message\",\"messageId\":\"m2\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"audio\",\"source\":{\"type\":\"base64\",\"mediaType\":\"audio/wav\",\"data\":\"UklGRg==\"}}]}}}";
+            var audio_frame = try parseFrame(gpa, audio_upd);
+            defer audio_frame.deinit();
+            const audio_su = try UpdateSessionNotification.parse(audio_frame.frame.notification.params.?);
+            const audio_blk = audio_su.update.agent_message.audio orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("audio/wav", audio_blk.mime_type);
+            try std.testing.expectEqualStrings("UklGRg==", audio_blk.data);
         }
     }.property, .{});
 }

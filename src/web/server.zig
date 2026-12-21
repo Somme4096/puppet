@@ -415,7 +415,7 @@ pub const ConfigServer = struct {
                 respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
                 return true;
             }
-            const body = readRequestBodyAlloc(self.gpa, req) catch |err| {
+            const body = readRequestBodyWithLimitAlloc(self.gpa, req, 8 * 1024 * 1024) catch |err| {
                 switch (err) {
                     error.StreamTooLong => respondJsonError(req, .payload_too_large, "Payload too large", null, false),
                     else => respondJsonError(req, .bad_request, "Failed to read request body", null, false),
@@ -434,6 +434,39 @@ pub const ConfigServer = struct {
             var abuf: [96]u8 = undefined;
             const resp = std.fmt.bufPrint(&abuf, "{{\"ok\":true,\"queued\":{d}}}", .{count}) catch return false;
             return respondJsonOk(req, resp, keep_alive);
+        }
+
+        if (std.mem.eql(u8, path, "/api/tts/test")) {
+            if (method != .POST) {
+                respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
+                return true;
+            }
+            const body = readRequestBodyAlloc(self.gpa, req) catch {
+                respondJsonError(req, .bad_request, "Failed to read request body", null, false);
+                return false;
+            };
+            defer self.gpa.free(body);
+
+            var sample_text: []const u8 = "Hello! Testing puppet voice output.";
+            const TtsTestPayload = struct {
+                text: ?[]const u8 = null,
+            };
+            var parsed_opt: ?std.json.Parsed(TtsTestPayload) = null;
+            defer if (parsed_opt) |p| p.deinit();
+            if (std.mem.trim(u8, body, " \t\r\n").len > 0) {
+                parsed_opt = std.json.parseFromSlice(TtsTestPayload, self.gpa, body, .{
+                    .ignore_unknown_fields = true,
+                }) catch {
+                    respondJsonError(req, .bad_request, "Invalid TTS test JSON", null, keep_alive);
+                    return true;
+                };
+                if (parsed_opt.?.value.text) |t| {
+                    const trimmed = std.mem.trim(u8, t, " \t\r\n");
+                    if (trimmed.len > 0) sample_text = trimmed;
+                }
+            }
+            self.store.queueTtsTest(self.io, sample_text);
+            return respondJsonOk(req, "{\"ok\":true}", keep_alive);
         }
 
         if (std.mem.eql(u8, path, "/api/acp/reset")) {
@@ -1236,12 +1269,27 @@ test "ConfigServer serves TOML file-set CRUD, JSON config patches, runtime actio
                 .PATCH,
                 "/api/config",
                 "application/json",
-                "{\"motion\":{\"auto_blink\":false},\"model\":{\"scale\":1.5}}",
+                "{\"motion\":{\"auto_blink\":false},\"model\":{\"scale\":1.5},\"tts\":{\"enabled\":true,\"protocol\":\"openai\",\"voice\":\"nova\"}}",
             );
             defer patch_cfg.deinit(gpa);
             try std.testing.expectEqual(std.http.Status.ok, patch_cfg.status);
             try std.testing.expect(!store.getSettings(io).motion.auto_blink);
             try std.testing.expectApproxEqAbs(@as(f32, 1.5), store.getSettings(io).model.scale, 1e-3);
+            try std.testing.expect(store.getSettings(io).tts.enabled);
+            try std.testing.expectEqual(core.settings.TtsProtocol.openai, store.getSettings(io).tts.protocol);
+            try std.testing.expectEqualStrings("nova", store.getSettings(io).tts.voice());
+
+            var tts_test_resp = try testHttpRequest(
+                gpa,
+                io,
+                srv.port,
+                .POST,
+                "/api/tts/test",
+                "application/json",
+                "{\"text\":\"Hello puppet\"}",
+            );
+            defer tts_test_resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.ok, tts_test_resp.status);
 
             var reset_view = try testHttpRequest(gpa, io, srv.port, .POST, "/api/runtime/reset-view", null, "{}");
             defer reset_view.deinit(gpa);
@@ -1275,6 +1323,7 @@ test "ConfigServer serves TOML file-set CRUD, JSON config patches, runtime actio
             try std.testing.expect(pending.shutdown);
             try std.testing.expect(pending.reset_view);
             try std.testing.expectEqual(emo, pending.preview_emotion.?);
+            try std.testing.expectEqualStrings("Hello puppet", pending.ttsTestText());
 
             var asset_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/assets/app.js", null, null);
             defer asset_resp.deinit(gpa);
@@ -1309,6 +1358,7 @@ test "ConfigServer serves embedded Vanilla ESM WebUI and avatar drawer upload/se
             try std.testing.expectEqual(std.http.Status.ok, root_page.status);
             try std.testing.expectEqualStrings("text/html; charset=utf-8", root_page.content_type);
             try std.testing.expect(std.mem.indexOf(u8, root_page.body, "id=\"upload-tile\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, root_page.body, "id=\"sel-tts-protocol\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, root_page.body, "src=\"/app.js") != null);
 
             var css_resp = try testHttpRequest(gpa, io, srv.port, .GET, "/styles.css", null, null);
