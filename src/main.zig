@@ -695,6 +695,7 @@ fn runDesktop(
 
     var speech_chunker: puppet.audio.tts.SpeechChunker = .{};
     defer speech_chunker.deinit(gpa);
+    speech_chunker.applyTtsSettings(&rt.settings.tts);
     var speech_sentences: std.ArrayList([]u8) = .empty;
     defer {
         for (speech_sentences.items) |s| gpa.free(s);
@@ -802,6 +803,7 @@ fn runDesktop(
             const prev_kind = rt.settings.model.kind;
 
             rt.applySettings(next_settings);
+            speech_chunker.applyTtsSettings(&rt.settings.tts);
             app.settings = rt.settings;
             app.applySettingsSync();
             app.setAudioVolume(rt.settings.tts.volume);

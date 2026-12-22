@@ -672,9 +672,35 @@ pub const SpeechChunker = struct {
     buf: std.ArrayList(u8) = .empty,
     in_code_fence: bool = false,
     backtick_run: u8 = 0,
-    min_sentence_bytes: usize = 8,
-    clause_split_bytes: usize = 72,
     max_chunk_bytes: usize = 240,
+    segmentation_enabled: bool = true,
+    keywords_buf: [core.settings.max_segmentation_keywords][core.settings.segmentation_keyword_capacity]u8 = core.settings.defaultSegmentationKeywordsBuf(),
+    keywords_lens: [core.settings.max_segmentation_keywords]u8 = core.settings.defaultSegmentationKeywordsLens(),
+    keywords_count: usize = core.settings.default_segmentation_keywords.len,
+
+    pub fn applyTtsSettings(self: *SpeechChunker, cfg: *const core.settings.TtsSettings) void {
+        self.segmentation_enabled = cfg.segmentation_enabled;
+        self.keywords_buf = cfg.segmentation_keywords_buf;
+        self.keywords_lens = cfg.segmentation_keywords_lens;
+        self.keywords_count = cfg.segmentationKeywordCount();
+    }
+
+    pub fn setKeywords(self: *SpeechChunker, items: []const []const u8) void {
+        var tmp: core.settings.TtsSettings = .{};
+        tmp.setSegmentationKeywords(items);
+        self.keywords_buf = tmp.segmentation_keywords_buf;
+        self.keywords_lens = tmp.segmentation_keywords_lens;
+        self.keywords_count = tmp.segmentationKeywordCount();
+    }
+
+    fn keywordCount(self: *const SpeechChunker) usize {
+        return @min(self.keywords_count, core.settings.max_segmentation_keywords);
+    }
+
+    fn keywordAt(self: *const SpeechChunker, idx: usize) []const u8 {
+        const len = @min(@as(usize, self.keywords_lens[idx]), core.settings.segmentation_keyword_capacity);
+        return self.keywords_buf[idx][0..len];
+    }
 
     pub fn deinit(self: *SpeechChunker, gpa: std.mem.Allocator) void {
         self.buf.deinit(gpa);
@@ -707,13 +733,6 @@ pub const SpeechChunker = struct {
             if (b == '*' or b == '_' or b == '#') continue;
             if (b == '\r') continue;
 
-            if (b == '\n') {
-                if (self.buf.items.len > 0) {
-                    try self.emitBuffered(gpa, out_sentences);
-                }
-                continue;
-            }
-
             try self.buf.append(gpa, b);
             if (self.shouldSplitNow()) {
                 try self.emitBuffered(gpa, out_sentences);
@@ -732,17 +751,21 @@ pub const SpeechChunker = struct {
     }
 
     fn shouldSplitNow(self: *const SpeechChunker) bool {
+        if (!self.segmentation_enabled) return false;
         const items = self.buf.items;
         if (items.len == 0) return false;
         if (!endsWithCompleteUtf8(items)) return false;
+
+        const kw_count = self.keywordCount();
+        for (0..kw_count) |idx| {
+            const kw = self.keywordAt(idx);
+            if (kw.len > 0 and std.mem.endsWith(u8, items, kw)) {
+                return true;
+            }
+        }
+
         if (items.len >= self.max_chunk_bytes) {
             return items[items.len - 1] == ' ' or items.len >= self.max_chunk_bytes + 48;
-        }
-        if (items.len >= self.min_sentence_bytes and endsWithSentenceBoundary(items)) {
-            return true;
-        }
-        if (items.len >= self.clause_split_bytes and endsWithClauseBoundary(items)) {
-            return true;
         }
         return false;
     }
@@ -761,24 +784,6 @@ pub const SpeechChunker = struct {
         self.buf.clearRetainingCapacity();
     }
 };
-
-fn endsWithSentenceBoundary(s: []const u8) bool {
-    if (s.len == 0) return false;
-    const last = s[s.len - 1];
-    if (last == '.' or last == '!' or last == '?') return true;
-    return std.mem.endsWith(u8, s, "。") or
-        std.mem.endsWith(u8, s, "！") or
-        std.mem.endsWith(u8, s, "？");
-}
-
-fn endsWithClauseBoundary(s: []const u8) bool {
-    if (s.len == 0) return false;
-    const last = s[s.len - 1];
-    if (last == ',' or last == ':' or last == ';') return true;
-    return std.mem.endsWith(u8, s, "、") or
-        std.mem.endsWith(u8, s, "，") or
-        std.mem.endsWith(u8, s, "；");
-}
 
 fn endsWithCompleteUtf8(s: []const u8) bool {
     if (s.len == 0) return true;
@@ -1251,6 +1256,27 @@ test "SpeechChunker splits sentences, skips fenced code blocks, and handles arbi
                 try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
                 try std.testing.expect(piece.len > 0);
             }
+
+            // Disabled segmentation buffers the entire turn (including newlines and long runs) until flush.
+            for (out.items) |s| gpa.free(s);
+            out.clearRetainingCapacity();
+            chunker.segmentation_enabled = false;
+            try chunker.pushDelta(gpa, "First line.\nSecond line!", &out);
+            try std.testing.expectEqual(@as(usize, 0), out.items.len);
+            try chunker.flush(gpa, &out);
+            try std.testing.expectEqual(@as(usize, 1), out.items.len);
+            try std.testing.expectEqualStrings("First line.\nSecond line!", out.items[0]);
+
+            // Custom keywords including \n control splitting explicitly.
+            for (out.items) |s| gpa.free(s);
+            out.clearRetainingCapacity();
+            chunker.segmentation_enabled = true;
+            chunker.setKeywords(&.{"\\n"});
+            try chunker.pushDelta(gpa, "One. Two!\nThree? Four", &out);
+            try chunker.flush(gpa, &out);
+            try std.testing.expectEqual(@as(usize, 2), out.items.len);
+            try std.testing.expectEqualStrings("One. Two!", out.items[0]);
+            try std.testing.expectEqualStrings("Three? Four", out.items[1]);
         }
     }.property, .{});
 }
