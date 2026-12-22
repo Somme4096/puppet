@@ -413,6 +413,19 @@ output {
   max-width: 320px;
 }
 
+.row-control-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 320px;
+}
+
+.row-control-group .text-input {
+  flex: 1;
+  min-width: 0;
+}
+
 .text-input::placeholder {
   color: var(--ink-muted);
 }

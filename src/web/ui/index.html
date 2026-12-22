@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>puppet</title>
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
 </head>
 <body>
   <main class="sheet">
@@ -263,6 +263,18 @@
               </div>
             </div>
 
+            <label class="row row-toggle">
+              <span class="row-label">Text Segmentation</span>
+              <input type="checkbox" class="switch" id="chk-tts-segmentation" data-bool="tts.segmentation.enabled" />
+            </label>
+
+            <div class="row" id="row-tts-seg-keywords">
+              <label class="row-label" for="inp-tts-seg-keywords">Segmentation Keywords</label>
+              <div class="row-control">
+                <input id="inp-tts-seg-keywords" type="text" class="text-input text-input-wide" placeholder="\n, ., !, ?, 。, ！, ？" />
+              </div>
+            </div>
+
             <div class="row" data-tts-protocols="openai,azure,google,voicevox">
               <label class="row-label" for="inp-tts-speed">Speed</label>
               <div class="row-control">
@@ -279,23 +291,13 @@
               </div>
             </div>
 
-            <label class="row row-toggle">
-              <span class="row-label">Text Segmentation</span>
-              <input type="checkbox" class="switch" id="chk-tts-segmentation" data-bool="tts.segmentation.enabled" />
-            </label>
-
-            <div class="row" id="row-tts-seg-keywords">
-              <label class="row-label" for="inp-tts-seg-keywords">Segmentation Keywords</label>
-              <div class="row-control">
-                <input id="inp-tts-seg-keywords" type="text" class="text-input text-input-wide" placeholder="\n, ., !, ?, 。, ！, ？" />
-              </div>
-            </div>
-
             <div class="row">
               <label class="row-label" for="inp-tts-test">Test Voice</label>
               <div class="row-control">
-                <input id="inp-tts-test" type="text" class="text-input text-input-wide" placeholder="Hello! Testing puppet voice output." />
-                <button type="button" class="btn" id="act-tts-test">Test</button>
+                <div class="row-control-group">
+                  <input id="inp-tts-test" type="text" class="text-input" placeholder="Hello! Testing puppet voice output." />
+                  <button type="button" class="btn" id="act-tts-test">Test</button>
+                </div>
               </div>
             </div>
           </div>
