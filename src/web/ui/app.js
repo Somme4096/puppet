@@ -165,16 +165,29 @@ function unescapeKeywordInput(raw) {
   return out;
 }
 
+function ensureTtsSegmentation() {
+  if (!state.settings) return null;
+  if (!state.settings.tts || typeof state.settings.tts !== "object") {
+    state.settings.tts = {};
+  }
+  if (!state.settings.tts.segmentation || typeof state.settings.tts.segmentation !== "object") {
+    state.settings.tts.segmentation = { enabled: true, keywords: [] };
+  }
+  if (!Array.isArray(state.settings.tts.segmentation.keywords)) {
+    state.settings.tts.segmentation.keywords = [];
+  }
+  return state.settings.tts.segmentation;
+}
+
 function renderSegmentationKeywords() {
   if (!el.ttsSegChips) return;
-  const enabled = Boolean(state.settings?.tts?.segmentation_enabled ?? true);
+  const seg = state.settings?.tts?.segmentation;
+  const enabled = Boolean(seg?.enabled ?? true);
   if (el.rowTtsSegKeywords) {
     el.rowTtsSegKeywords.hidden = !enabled;
   }
 
-  const list = Array.isArray(state.settings?.tts?.segmentation_keywords)
-    ? state.settings.tts.segmentation_keywords
-    : [];
+  const list = Array.isArray(seg?.keywords) ? seg.keywords : [];
   el.ttsSegChips.replaceChildren();
   if (list.length === 0) {
     const empty = document.createElement("span");
@@ -198,12 +211,11 @@ function renderSegmentationKeywords() {
     rm.setAttribute("aria-label", `Remove ${escapeKeywordForDisplay(kw)}`);
     rm.textContent = "×";
     rm.addEventListener("click", () => {
-      if (!state.settings?.tts) return;
-      const cur = Array.isArray(state.settings.tts.segmentation_keywords)
-        ? state.settings.tts.segmentation_keywords.slice()
-        : [];
+      const target = ensureTtsSegmentation();
+      if (!target) return;
+      const cur = target.keywords.slice();
       cur.splice(idx, 1);
-      state.settings.tts.segmentation_keywords = cur;
+      target.keywords = cur;
       renderSegmentationKeywords();
       scheduleSave();
     });
@@ -214,18 +226,17 @@ function renderSegmentationKeywords() {
 }
 
 function addSegmentationKeywordFromInput() {
-  if (!state.settings?.tts || !el.inpTtsSegKeyword) return;
+  const target = ensureTtsSegmentation();
+  if (!target || !el.inpTtsSegKeyword) return;
   const raw = el.inpTtsSegKeyword.value;
   if (!raw) return;
   const decoded = unescapeKeywordInput(raw);
   if (!decoded) return;
 
-  const cur = Array.isArray(state.settings.tts.segmentation_keywords)
-    ? state.settings.tts.segmentation_keywords.slice()
-    : [];
+  const cur = target.keywords.slice();
   if (!cur.includes(decoded)) {
     cur.push(decoded);
-    state.settings.tts.segmentation_keywords = cur;
+    target.keywords = cur;
     renderSegmentationKeywords();
     scheduleSave();
   }
@@ -660,7 +671,7 @@ function bindControls() {
     input.addEventListener("change", () => {
       if (!state.settings) return;
       setByPath(state.settings, input.dataset.bool, input.checked);
-      if (input.dataset.bool === "tts.segmentation_enabled") {
+      if (input.dataset.bool === "tts.segmentation.enabled") {
         renderSegmentationKeywords();
       }
       scheduleSave();

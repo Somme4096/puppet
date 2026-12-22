@@ -679,18 +679,18 @@ pub const SpeechChunker = struct {
     keywords_count: usize = core.settings.default_segmentation_keywords.len,
 
     pub fn applyTtsSettings(self: *SpeechChunker, cfg: *const core.settings.TtsSettings) void {
-        self.segmentation_enabled = cfg.segmentation_enabled;
-        self.keywords_buf = cfg.segmentation_keywords_buf;
-        self.keywords_lens = cfg.segmentation_keywords_lens;
-        self.keywords_count = cfg.segmentationKeywordCount();
+        self.segmentation_enabled = cfg.segmentation.enabled;
+        self.keywords_buf = cfg.segmentation.keywords_buf;
+        self.keywords_lens = cfg.segmentation.keywords_lens;
+        self.keywords_count = cfg.segmentation.keywordCount();
     }
 
     pub fn setKeywords(self: *SpeechChunker, items: []const []const u8) void {
-        var tmp: core.settings.TtsSettings = .{};
-        tmp.setSegmentationKeywords(items);
-        self.keywords_buf = tmp.segmentation_keywords_buf;
-        self.keywords_lens = tmp.segmentation_keywords_lens;
-        self.keywords_count = tmp.segmentationKeywordCount();
+        var tmp: core.settings.TtsSegmentationSettings = .{};
+        tmp.setKeywords(items);
+        self.keywords_buf = tmp.keywords_buf;
+        self.keywords_lens = tmp.keywords_lens;
+        self.keywords_count = tmp.keywordCount();
     }
 
     fn keywordCount(self: *const SpeechChunker) usize {

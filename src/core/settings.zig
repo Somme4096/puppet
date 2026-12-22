@@ -229,6 +229,51 @@ pub const AcpSettings = struct {
     }
 };
 
+pub const TtsSegmentationSettings = struct {
+    enabled: bool = true,
+    keywords_buf: [max_segmentation_keywords][segmentation_keyword_capacity]u8 = defaultSegmentationKeywordsBuf(),
+    keywords_lens: [max_segmentation_keywords]u8 = defaultSegmentationKeywordsLens(),
+    keywords_count: usize = default_segmentation_keywords.len,
+
+    pub fn keywordCount(self: *const TtsSegmentationSettings) usize {
+        return @min(self.keywords_count, max_segmentation_keywords);
+    }
+
+    pub fn keyword(self: *const TtsSegmentationSettings, idx: usize) []const u8 {
+        if (idx >= self.keywordCount()) return "";
+        const len = @min(@as(usize, self.keywords_lens[idx]), segmentation_keyword_capacity);
+        return self.keywords_buf[idx][0..len];
+    }
+
+    pub fn setKeywords(self: *TtsSegmentationSettings, items: []const []const u8) void {
+        self.keywords_buf = @splat(@splat(0));
+        self.keywords_lens = @splat(0);
+        self.keywords_count = 0;
+
+        for (items) |raw| {
+            if (self.keywords_count >= max_segmentation_keywords) break;
+            var decoded: [segmentation_keyword_capacity]u8 = @splat(0);
+            const len = unescapeSegmentationKeyword(raw, &decoded);
+            if (len == 0) continue;
+            const candidate = decoded[0..len];
+
+            var dup = false;
+            for (0..self.keywords_count) |existing_idx| {
+                if (std.mem.eql(u8, self.keyword(existing_idx), candidate)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+
+            const slot = self.keywords_count;
+            @memcpy(self.keywords_buf[slot][0..len], candidate);
+            self.keywords_lens[slot] = @intCast(len);
+            self.keywords_count += 1;
+        }
+    }
+};
+
 pub const TtsSettings = struct {
     enabled: bool = false,
     protocol: TtsProtocol = .openai,
@@ -246,48 +291,7 @@ pub const TtsSettings = struct {
     instructions_len: usize = 0,
     speed: f32 = 1.0,
     volume: f32 = 1.0,
-    segmentation_enabled: bool = true,
-    segmentation_keywords_buf: [max_segmentation_keywords][segmentation_keyword_capacity]u8 = defaultSegmentationKeywordsBuf(),
-    segmentation_keywords_lens: [max_segmentation_keywords]u8 = defaultSegmentationKeywordsLens(),
-    segmentation_keywords_count: usize = default_segmentation_keywords.len,
-
-    pub fn segmentationKeywordCount(self: *const TtsSettings) usize {
-        return @min(self.segmentation_keywords_count, max_segmentation_keywords);
-    }
-
-    pub fn segmentationKeyword(self: *const TtsSettings, idx: usize) []const u8 {
-        if (idx >= self.segmentationKeywordCount()) return "";
-        const len = @min(@as(usize, self.segmentation_keywords_lens[idx]), segmentation_keyword_capacity);
-        return self.segmentation_keywords_buf[idx][0..len];
-    }
-
-    pub fn setSegmentationKeywords(self: *TtsSettings, items: []const []const u8) void {
-        self.segmentation_keywords_buf = @splat(@splat(0));
-        self.segmentation_keywords_lens = @splat(0);
-        self.segmentation_keywords_count = 0;
-
-        for (items) |raw| {
-            if (self.segmentation_keywords_count >= max_segmentation_keywords) break;
-            var decoded: [segmentation_keyword_capacity]u8 = @splat(0);
-            const len = unescapeSegmentationKeyword(raw, &decoded);
-            if (len == 0) continue;
-            const candidate = decoded[0..len];
-
-            var dup = false;
-            for (0..self.segmentation_keywords_count) |existing_idx| {
-                if (std.mem.eql(u8, self.segmentationKeyword(existing_idx), candidate)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) continue;
-
-            const slot = self.segmentation_keywords_count;
-            @memcpy(self.segmentation_keywords_buf[slot][0..len], candidate);
-            self.segmentation_keywords_lens[slot] = @intCast(len);
-            self.segmentation_keywords_count += 1;
-        }
-    }
+    segmentation: TtsSegmentationSettings = .{},
 
     pub fn url(self: *const TtsSettings) []const u8 {
         const len = @min(self.url_len, self.url_buf.len);
@@ -428,6 +432,11 @@ const SerializedAcp = struct {
     auto_approve_readonly: bool = false,
 };
 
+const SerializedTtsSegmentation = struct {
+    enabled: bool = true,
+    keywords: []const []const u8 = &default_segmentation_keywords,
+};
+
 const SerializedTts = struct {
     enabled: bool = false,
     protocol: []const u8 = "openai",
@@ -439,8 +448,7 @@ const SerializedTts = struct {
     instructions: []const u8 = "",
     speed: f32 = 1.0,
     volume: f32 = 1.0,
-    segmentation_enabled: bool = true,
-    segmentation_keywords: []const []const u8 = &default_segmentation_keywords,
+    segmentation: SerializedTtsSegmentation = .{},
 };
 
 const SerializedWeb = struct {
@@ -517,6 +525,11 @@ const PatchAcp = struct {
     auto_approve_readonly: ?bool = null,
 };
 
+const PatchTtsSegmentation = struct {
+    enabled: ?bool = null,
+    keywords: ?[]const []const u8 = null,
+};
+
 const PatchTts = struct {
     enabled: ?bool = null,
     protocol: ?[]const u8 = null,
@@ -528,8 +541,7 @@ const PatchTts = struct {
     instructions: ?[]const u8 = null,
     speed: ?f32 = null,
     volume: ?f32 = null,
-    segmentation_enabled: ?bool = null,
-    segmentation_keywords: ?[]const []const u8 = null,
+    segmentation: ?PatchTtsSegmentation = null,
 };
 
 const PatchWeb = struct {
@@ -606,6 +618,11 @@ const TomlAcpPatch = struct {
     auto_approve_readonly: ?bool = null,
 };
 
+const TomlTtsSegmentationPatch = struct {
+    enabled: ?bool = null,
+    keywords: ?[]const []const u8 = null,
+};
+
 const TomlTtsPatch = struct {
     enabled: ?bool = null,
     protocol: ?TtsProtocol = null,
@@ -617,8 +634,7 @@ const TomlTtsPatch = struct {
     instructions: ?[]const u8 = null,
     speed: ?f32 = null,
     volume: ?f32 = null,
-    segmentation_enabled: ?bool = null,
-    segmentation_keywords: ?[]const []const u8 = null,
+    segmentation: ?TomlTtsSegmentationPatch = null,
 };
 
 const TomlWebPatch = struct {
@@ -733,10 +749,10 @@ pub const AppSettings = struct {
         self.tts.instructions_len = @min(self.tts.instructions_len, path_capacity);
         self.tts.speed = avatar.clampRange(self.tts.speed, 0.25, 4.0);
         self.tts.volume = avatar.clampRange(self.tts.volume, 0.0, 2.0);
-        self.tts.segmentation_keywords_count = @min(self.tts.segmentation_keywords_count, max_segmentation_keywords);
-        for (0..self.tts.segmentation_keywords_count) |idx| {
-            self.tts.segmentation_keywords_lens[idx] = @min(
-                self.tts.segmentation_keywords_lens[idx],
+        self.tts.segmentation.keywords_count = @min(self.tts.segmentation.keywords_count, max_segmentation_keywords);
+        for (0..self.tts.segmentation.keywords_count) |idx| {
+            self.tts.segmentation.keywords_lens[idx] = @min(
+                self.tts.segmentation.keywords_lens[idx],
                 @as(u8, @intCast(segmentation_keyword_capacity)),
             );
         }
@@ -837,13 +853,16 @@ pub const AppSettings = struct {
         try toml.writeStringField(w, "instructions", copy.tts.instructions());
         try toml.writeFloatField(w, "speed", copy.tts.speed);
         try toml.writeFloatField(w, "volume", copy.tts.volume);
-        try toml.writeBoolField(w, "segmentation_enabled", copy.tts.segmentation_enabled);
+        try w.writeByte('\n');
+
+        try toml.writeSection(w, "tts.segmentation");
+        try toml.writeBoolField(w, "enabled", copy.tts.segmentation.enabled);
         var toml_kw_slices: [max_segmentation_keywords][]const u8 = undefined;
-        const toml_kw_count = copy.tts.segmentationKeywordCount();
+        const toml_kw_count = copy.tts.segmentation.keywordCount();
         for (0..toml_kw_count) |idx| {
-            toml_kw_slices[idx] = copy.tts.segmentationKeyword(idx);
+            toml_kw_slices[idx] = copy.tts.segmentation.keyword(idx);
         }
-        try toml.writeStringArrayField(w, "segmentation_keywords", toml_kw_slices[0..toml_kw_count]);
+        try toml.writeStringArrayField(w, "keywords", toml_kw_slices[0..toml_kw_count]);
         try w.writeByte('\n');
 
         try toml.writeSection(w, "web");
@@ -953,8 +972,10 @@ pub const AppSettings = struct {
             if (t.instructions) |v| next.tts.setInstructions(v);
             if (t.speed) |v| next.tts.speed = try ensureFiniteF32(v, diag);
             if (t.volume) |v| next.tts.volume = try ensureFiniteF32(v, diag);
-            if (t.segmentation_enabled) |v| next.tts.segmentation_enabled = v;
-            if (t.segmentation_keywords) |kws| next.tts.setSegmentationKeywords(kws);
+            if (t.segmentation) |seg| {
+                if (seg.enabled) |v| next.tts.segmentation.enabled = v;
+                if (seg.keywords) |kws| next.tts.segmentation.setKeywords(kws);
+            }
         }
         if (patch.web) |wb| {
             if (wb.host) |h| next.web.setHost(h);
@@ -992,9 +1013,9 @@ pub const AppSettings = struct {
         var copy = self.*;
         copy.sanitize();
         var json_kw_slices: [max_segmentation_keywords][]const u8 = undefined;
-        const json_kw_count = copy.tts.segmentationKeywordCount();
+        const json_kw_count = copy.tts.segmentation.keywordCount();
         for (0..json_kw_count) |idx| {
-            json_kw_slices[idx] = copy.tts.segmentationKeyword(idx);
+            json_kw_slices[idx] = copy.tts.segmentation.keyword(idx);
         }
         const payload: SerializedAppSettings = .{
             .model = .{
@@ -1059,8 +1080,10 @@ pub const AppSettings = struct {
                 .instructions = copy.tts.instructions(),
                 .speed = copy.tts.speed,
                 .volume = copy.tts.volume,
-                .segmentation_enabled = copy.tts.segmentation_enabled,
-                .segmentation_keywords = json_kw_slices[0..json_kw_count],
+                .segmentation = .{
+                    .enabled = copy.tts.segmentation.enabled,
+                    .keywords = json_kw_slices[0..json_kw_count],
+                },
             },
             .web = .{
                 .host = copy.web.host(),
@@ -1153,8 +1176,10 @@ pub const AppSettings = struct {
             if (t.instructions) |v| next.tts.setInstructions(v);
             if (t.speed) |v| next.tts.speed = v;
             if (t.volume) |v| next.tts.volume = v;
-            if (t.segmentation_enabled) |v| next.tts.segmentation_enabled = v;
-            if (t.segmentation_keywords) |kws| next.tts.setSegmentationKeywords(kws);
+            if (t.segmentation) |seg| {
+                if (seg.enabled) |v| next.tts.segmentation.enabled = v;
+                if (seg.keywords) |kws| next.tts.segmentation.setKeywords(kws);
+            }
         }
         if (patch.web) |wb| {
             if (wb.host) |h| next.web.setHost(h);
@@ -1684,11 +1709,11 @@ test "settings toml and json serialization roundtrip cleanly" {
             s.tts.protocol = smith.value(TtsProtocol);
             s.tts.speed = 0.5 + @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 200))) / 100.0;
             s.tts.volume = @as(f32, @floatFromInt(smith.valueRangeAtMost(u8, 0, 150))) / 100.0;
-            s.tts.segmentation_enabled = smith.value(bool);
+            s.tts.segmentation.enabled = smith.value(bool);
             if (smith.value(bool)) {
-                s.tts.setSegmentationKeywords(&.{ "\\n", "。", "！", "---" });
+                s.tts.segmentation.setKeywords(&.{ "\\n", "。", "！", "---" });
             } else {
-                s.tts.setSegmentationKeywords(&.{});
+                s.tts.segmentation.setKeywords(&.{});
             }
             s.window.always_on_top = smith.value(bool);
             s.window.click_through = smith.value(bool);
@@ -1735,10 +1760,10 @@ test "settings toml and json serialization roundtrip cleanly" {
             try std.testing.expectEqualStrings(s.tts.language(), toml_round.tts.language());
             try std.testing.expect(@abs(s.tts.speed - toml_round.tts.speed) < 0.01);
             try std.testing.expect(@abs(s.tts.volume - toml_round.tts.volume) < 0.01);
-            try std.testing.expectEqual(s.tts.segmentation_enabled, toml_round.tts.segmentation_enabled);
-            try std.testing.expectEqual(s.tts.segmentationKeywordCount(), toml_round.tts.segmentationKeywordCount());
-            for (0..s.tts.segmentationKeywordCount()) |idx| {
-                try std.testing.expectEqualStrings(s.tts.segmentationKeyword(idx), toml_round.tts.segmentationKeyword(idx));
+            try std.testing.expectEqual(s.tts.segmentation.enabled, toml_round.tts.segmentation.enabled);
+            try std.testing.expectEqual(s.tts.segmentation.keywordCount(), toml_round.tts.segmentation.keywordCount());
+            for (0..s.tts.segmentation.keywordCount()) |idx| {
+                try std.testing.expectEqualStrings(s.tts.segmentation.keyword(idx), toml_round.tts.segmentation.keyword(idx));
             }
             try std.testing.expectEqual(s.window.always_on_top, toml_round.window.always_on_top);
             try std.testing.expectEqual(s.window.click_through, toml_round.window.click_through);
@@ -1757,10 +1782,10 @@ test "settings toml and json serialization roundtrip cleanly" {
             try std.testing.expectEqual(s.web.port, json_round.web.port);
             try std.testing.expectEqual(s.tts.protocol, json_round.tts.protocol);
             try std.testing.expectEqualStrings(s.tts.voice(), json_round.tts.voice());
-            try std.testing.expectEqual(s.tts.segmentation_enabled, json_round.tts.segmentation_enabled);
-            try std.testing.expectEqual(s.tts.segmentationKeywordCount(), json_round.tts.segmentationKeywordCount());
-            for (0..s.tts.segmentationKeywordCount()) |idx| {
-                try std.testing.expectEqualStrings(s.tts.segmentationKeyword(idx), json_round.tts.segmentationKeyword(idx));
+            try std.testing.expectEqual(s.tts.segmentation.enabled, json_round.tts.segmentation.enabled);
+            try std.testing.expectEqual(s.tts.segmentation.keywordCount(), json_round.tts.segmentation.keywordCount());
+            for (0..s.tts.segmentation.keywordCount()) |idx| {
+                try std.testing.expectEqualStrings(s.tts.segmentation.keyword(idx), json_round.tts.segmentation.keyword(idx));
             }
             try std.testing.expectEqualStrings(s.acp.command(), json_round.acp.command());
             try std.testing.expectEqual(s.acp.transport, json_round.acp.transport);
