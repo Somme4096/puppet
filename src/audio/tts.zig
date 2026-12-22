@@ -1,6 +1,8 @@
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
+const acp = @import("../acp/mod.zig");
+const player = @import("player.zig");
 const pcm = @import("pcm.zig");
 
 pub const TtsError = error{
@@ -325,6 +327,8 @@ const HttpResponsePayload = struct {
     }
 };
 
+pub const default_max_response_bytes: usize = 64 * 1024 * 1024;
+
 fn httpPostAlloc(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -332,6 +336,18 @@ fn httpPostAlloc(
     content_type: ?[]const u8,
     extra_headers: []const std.http.Header,
     body: []const u8,
+) !HttpResponsePayload {
+    return httpPostLimitedAlloc(gpa, io, url, content_type, extra_headers, body, default_max_response_bytes);
+}
+
+fn httpPostLimitedAlloc(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    content_type: ?[]const u8,
+    extra_headers: []const std.http.Header,
+    body: []const u8,
+    max_body: usize,
 ) !HttpResponsePayload {
     const uri = try std.Uri.parse(url);
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -353,24 +369,79 @@ fn httpPostAlloc(
         try bw.writer.writeAll(body);
     }
     try bw.end();
-    try req.connection.?.flush();
+    if (req.connection) |conn| try conn.flush();
 
     var response = try req.receiveHead(&.{});
     const status = response.head.status;
+    // Copy content_type before response.reader() invalidates the head strings.
     const ct = try gpa.dupe(u8, response.head.content_type orelse "");
     errdefer gpa.free(ct);
 
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
     var transfer_buf: [8192]u8 = undefined;
     const body_reader = response.reader(&transfer_buf);
-    _ = try body_reader.streamRemaining(&out.writer);
+    const resp_body = try body_reader.allocRemaining(gpa, .limited(max_body));
+    errdefer gpa.free(resp_body);
 
     return .{
         .status = status,
         .content_type = ct,
-        .body = try out.toOwnedSlice(),
+        .body = resp_body,
     };
+}
+
+/// Writes a short HTTP failure description into out, only the response body is inspected, never the request.
+fn writeHttpErrorDetail(
+    gpa: std.mem.Allocator,
+    status: std.http.Status,
+    body: []const u8,
+    out: []u8,
+) usize {
+    if (out.len == 0) return 0;
+    const prefix = std.fmt.bufPrint(out, "HTTP {d}", .{@backingInt(status)}) catch {
+        out[0] = 0;
+        return 0;
+    };
+    var len = prefix.len;
+    if (body.len == 0 or body.len > 8192) return len;
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, body, .{}) catch return len;
+    defer parsed.deinit();
+    if (parsed.value != .object) return len;
+
+    var msg: ?[]const u8 = null;
+    if (parsed.value.object.get("error")) |e| {
+        switch (e) {
+            .string => |s| msg = s,
+            .object => |eo| {
+                if (eo.get("message")) |m| {
+                    if (m == .string) msg = m.string;
+                }
+            },
+            else => {},
+        }
+    }
+    if (msg == null) {
+        if (parsed.value.object.get("message")) |m| {
+            if (m == .string) msg = m.string;
+        } else if (parsed.value.object.get("detail")) |d| {
+            if (d == .string) msg = d.string;
+        }
+    }
+    const clean = if (msg) |m| std.mem.trim(u8, m, " \t\r\n") else "";
+    if (clean.len > 0 and len + 2 <= out.len) {
+        out[len] = ':';
+        out[len + 1] = ' ';
+        len += 2;
+        const take = @min(clean.len, out.len - len);
+        @memcpy(out[len .. len + take], clean[0..take]);
+        len += take;
+    }
+    return len;
+}
+
+fn checkHttpStatus(gpa: std.mem.Allocator, resp: *const HttpResponsePayload, detail_buf: []u8) !void {
+    if (resp.status == .ok) return;
+    _ = writeHttpErrorDetail(gpa, resp.status, resp.body, detail_buf);
+    return error.HttpStatusError;
 }
 
 fn patchVoicevoxSpeedAlloc(gpa: std.mem.Allocator, query_json: []const u8, speed: f32) ![]u8 {
@@ -389,6 +460,37 @@ pub fn synthesizeAlloc(
     io: std.Io,
     cfg: *const core.settings.TtsSettings,
     raw_text: []const u8,
+) !pcm.DecodedAudio {
+    var scratch: [160]u8 = @splat(0);
+    return synthesizeAllocDetailed(gpa, io, cfg, raw_text, &scratch);
+}
+
+/// Like synthesizeAlloc, but writes a short failure diagnostic into detail_buf.
+pub fn synthesizeAllocDetailed(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const core.settings.TtsSettings,
+    raw_text: []const u8,
+    detail_buf: []u8,
+) !pcm.DecodedAudio {
+    if (detail_buf.len > 0) detail_buf[0] = 0;
+    const res = synthesizeInner(gpa, io, cfg, raw_text, detail_buf);
+    if (res) |audio| return audio else |err| {
+        if (detail_buf.len > 0 and detail_buf[0] == 0) {
+            const name = @errorName(err);
+            const take = @min(name.len, detail_buf.len);
+            @memcpy(detail_buf[0..take], name[0..take]);
+        }
+        return err;
+    }
+}
+
+fn synthesizeInner(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const core.settings.TtsSettings,
+    raw_text: []const u8,
+    detail_buf: []u8,
 ) !pcm.DecodedAudio {
     const text = std.mem.trim(u8, raw_text, " \t\r\n");
     if (text.len == 0) return error.EmptyText;
@@ -413,7 +515,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/json", headers_buf[0..h_len], body);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
             const ct = if (resp.content_type.len > 0) resp.content_type else "audio/wav";
             return pcm.decodeAudioBytesAlloc(gpa, io, resp.body, ct);
         },
@@ -429,7 +531,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/json", headers_buf[0..h_len], body);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
             if (resp.body.len >= 12 and std.mem.eql(u8, resp.body[0..4], "RIFF")) {
                 return pcm.decodeWavMonoAlloc(gpa, resp.body);
             }
@@ -457,7 +559,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/ssml+xml", headers_buf[0..h_len], ssml);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
             return pcm.decodeAudioBytesAlloc(gpa, io, resp.body, "audio/wav");
         },
         .google => {
@@ -472,7 +574,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/json", headers_buf[0..h_len], body);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
 
             var parsed = std.json.parseFromSlice(std.json.Value, gpa, resp.body, .{}) catch {
                 return error.InvalidResponseJson;
@@ -509,7 +611,7 @@ pub fn synthesizeAlloc(
 
             var q_resp = try httpPostAlloc(gpa, io, query_url, null, headers_buf[0..h_len], "");
             defer q_resp.deinit(gpa);
-            if (q_resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &q_resp, detail_buf);
 
             const patched_query = try patchVoicevoxSpeedAlloc(gpa, q_resp.body, core.avatar.clampRange(cfg.speed, 0.25, 4.0));
             defer gpa.free(patched_query);
@@ -519,7 +621,7 @@ pub fn synthesizeAlloc(
 
             var s_resp = try httpPostAlloc(gpa, io, synth_url, "application/json", headers_buf[0..h_len], patched_query);
             defer s_resp.deinit(gpa);
-            if (s_resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &s_resp, detail_buf);
             return pcm.decodeAudioBytesAlloc(gpa, io, s_resp.body, "audio/wav");
         },
         .fish_audio => {
@@ -542,7 +644,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/json", headers_buf[0..h_len], body);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
             const ct = if (resp.content_type.len > 0) resp.content_type else "audio/wav";
             return pcm.decodeAudioBytesAlloc(gpa, io, resp.body, ct);
         },
@@ -560,7 +662,7 @@ pub fn synthesizeAlloc(
             }
             var resp = try httpPostAlloc(gpa, io, endpoint, "application/json", headers_buf[0..h_len], body);
             defer resp.deinit(gpa);
-            if (resp.status != .ok) return error.HttpStatusError;
+            try checkHttpStatus(gpa, &resp, detail_buf);
             return pcm.decodeAudioBytesAlloc(gpa, io, resp.body, "audio/wav");
         },
     }
@@ -632,6 +734,7 @@ pub const SpeechChunker = struct {
     fn shouldSplitNow(self: *const SpeechChunker) bool {
         const items = self.buf.items;
         if (items.len == 0) return false;
+        if (!endsWithCompleteUtf8(items)) return false;
         if (items.len >= self.max_chunk_bytes) {
             return items[items.len - 1] == ' ' or items.len >= self.max_chunk_bytes + 48;
         }
@@ -677,9 +780,59 @@ fn endsWithClauseBoundary(s: []const u8) bool {
         std.mem.endsWith(u8, s, "；");
 }
 
+fn endsWithCompleteUtf8(s: []const u8) bool {
+    if (s.len == 0) return true;
+    const last = s[s.len - 1];
+    if (last < 0x80) return true;
+
+    // Walk back at most 3 continuation bytes (10xxxxxx) to find the leading byte.
+    var i: usize = s.len;
+    var walked: usize = 0;
+    while (i > 0 and walked < 4) {
+        i -= 1;
+        walked += 1;
+        const b = s[i];
+        if ((b & 0xC0) != 0x80) {
+            const expected = std.unicode.utf8ByteSequenceLength(b) catch return true;
+            return (s.len - i) >= expected;
+        }
+    }
+    return true;
+}
+
+fn isUnspeakableUnicodePunct(cp: u21) bool {
+    // Whitespace, control, general punctuation, CJK symbols/punctuation, fullwidth punctuation.
+    if (cp <= 0x20 or cp == 0x7F or cp == 0xA0) return true;
+    if (cp >= 0x2000 and cp <= 0x206F) return true;
+    if (cp >= 0x3000 and cp <= 0x303F) return true;
+    if (cp >= 0xFE30 and cp <= 0xFE6F) return true;
+    if (cp >= 0xFF01 and cp <= 0xFF0F) return true;
+    if (cp >= 0xFF1A and cp <= 0xFF20) return true;
+    if (cp >= 0xFF3B and cp <= 0xFF40) return true;
+    if (cp >= 0xFF5B and cp <= 0xFF65) return true;
+    return false;
+}
+
 fn hasSpeakableContent(s: []const u8) bool {
-    for (s) |b| {
-        if (std.ascii.isAlphanumeric(b) or b >= 0x80) return true;
+    var i: usize = 0;
+    while (i < s.len) {
+        const b = s[i];
+        if (b < 0x80) {
+            if (std.ascii.isAlphanumeric(b)) return true;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch {
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > s.len) break;
+        const cp = std.unicode.utf8Decode(s[i .. i + seq_len]) catch {
+            i += 1;
+            continue;
+        };
+        if (!isUnspeakableUnicodePunct(cp)) return true;
+        i += seq_len;
     }
     return false;
 }
@@ -872,9 +1025,18 @@ pub const SpeechWorker = struct {
             defer job.deinit(self.gpa);
             const job_gen = job.generation();
 
+            var detail: [160]u8 = @splat(0);
             const decoded_res = switch (job) {
-                .tts_text => |j| synthesizeAlloc(self.gpa, self.io, &j.settings, j.text),
-                .direct_audio => |j| pcm.decodeBase64AudioAlloc(self.gpa, self.io, j.data_base64, j.mime_type),
+                .tts_text => |j| synthesizeAllocDetailed(self.gpa, self.io, &j.settings, j.text, &detail),
+                .direct_audio => |j| blk: {
+                    const r = pcm.decodeBase64AudioAlloc(self.gpa, self.io, j.data_base64, j.mime_type);
+                    if (r) |audio| break :blk audio else |err| {
+                        const name = @errorName(err);
+                        const take = @min(name.len, detail.len);
+                        @memcpy(detail[0..take], name[0..take]);
+                        break :blk err;
+                    }
+                },
             };
 
             if (decoded_res) |clip_val| {
@@ -895,12 +1057,12 @@ pub const SpeechWorker = struct {
                 };
                 self.completed_clips +|= 1;
                 self.last_error_len = 0;
-            } else |err| {
+            } else |_| {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 if (!self.stop_requested and self.generation == job_gen) {
                     self.failed_jobs +|= 1;
-                    self.setLastErrorUnlocked(@errorName(err));
+                    self.setLastErrorUnlocked(std.mem.sliceTo(&detail, 0));
                 }
             }
         }
@@ -984,7 +1146,22 @@ const MockTtsServer = struct {
                 self.gpa.free(body);
             } else |_| continue;
 
-            if (std.mem.startsWith(u8, target, "/audio_query")) {
+            if (std.mem.indexOf(u8, target, "/fail") != null) {
+                req.respond("{\"error\":{\"message\":\"voice not found\"}}", .{
+                    .status = .internal_server_error,
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }},
+                }) catch {};
+            } else if (std.mem.indexOf(u8, target, "/huge") != null) {
+                const big = self.gpa.alloc(u8, 256 * 1024) catch continue;
+                defer self.gpa.free(big);
+                @memset(big, 0);
+                req.respond(big, .{
+                    .status = .ok,
+                    .keep_alive = false,
+                    .extra_headers = &.{.{ .name = "Content-Type", .value = "audio/wav" }},
+                }) catch {};
+            } else if (std.mem.startsWith(u8, target, "/audio_query")) {
                 req.respond("{\"speedScale\":1.0}", .{
                     .status = .ok,
                     .keep_alive = false,
@@ -1041,6 +1218,39 @@ test "SpeechChunker splits sentences, skips fenced code blocks, and handles arbi
             try std.testing.expectEqual(@as(usize, 2), out.items.len);
             try std.testing.expectEqualStrings("Hello world!", out.items[0]);
             try std.testing.expectEqualStrings("Next sentence here.", out.items[1]);
+
+            for (out.items) |s| gpa.free(s);
+            out.clearRetainingCapacity();
+
+            // Japanese text with quotes and long space-free run must preserve valid UTF-8 and drop dangling punctuation.
+            const jp_sample = "「ご主人さま、わたしの新しいお声はちゃんと届いていますか？」";
+            var jpos: usize = 0;
+            while (jpos < jp_sample.len) {
+                const jstep: usize = smith.valueRangeAtMost(u8, 1, 7);
+                const jend = @min(jp_sample.len, jpos + jstep);
+                try chunker.pushDelta(gpa, jp_sample[jpos..jend], &out);
+                jpos = jend;
+            }
+            try chunker.flush(gpa, &out);
+            try std.testing.expectEqual(@as(usize, 1), out.items.len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out.items[0]));
+            try std.testing.expect(std.mem.indexOf(u8, out.items[0], "ご主人さま") != null);
+
+            for (out.items) |s| gpa.free(s);
+            out.clearRetainingCapacity();
+
+            var long_jp: std.ArrayList(u8) = .empty;
+            defer long_jp.deinit(gpa);
+            for (0..40) |_| {
+                try long_jp.appendSlice(gpa, "あいうえお");
+            }
+            try chunker.pushDelta(gpa, long_jp.items, &out);
+            try chunker.flush(gpa, &out);
+            try std.testing.expect(out.items.len >= 2);
+            for (out.items) |piece| {
+                try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
+                try std.testing.expect(piece.len > 0);
+            }
         }
     }.property, .{});
 }
@@ -1100,4 +1310,148 @@ test "TTS protocol builders and live HTTP synthesis work across all supported pr
             try std.testing.expectEqual(@as(usize, 8), clips.items[0].samples.len);
         }
     }.property, .{ .trials = 7 });
+}
+
+test "TTS HTTP layer surfaces server error JSON and caps oversized responses without crashing" {
+    try prop.check({}, struct {
+        fn property(_: void, _: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+
+            var srv = try MockTtsServer.start(gpa, io);
+            defer srv.deinit();
+
+            const fail_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/fail", .{srv.port});
+            defer gpa.free(fail_url);
+            const huge_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/huge", .{srv.port});
+            defer gpa.free(huge_url);
+
+            var resp = try httpPostLimitedAlloc(gpa, io, fail_url, "application/json", &.{}, "{}", 4096);
+            defer resp.deinit(gpa);
+            try std.testing.expectEqual(std.http.Status.internal_server_error, resp.status);
+            var detail: [160]u8 = @splat(0);
+            const dlen = writeHttpErrorDetail(gpa, resp.status, resp.body, &detail);
+            try std.testing.expectEqualStrings("HTTP 500: voice not found", detail[0..dlen]);
+
+            var cfg: core.settings.TtsSettings = .{ .enabled = true, .protocol = .openai };
+            cfg.setUrl(fail_url);
+            cfg.setModel("irodori-tts");
+            cfg.setVoice("sophia");
+            var detail2: [160]u8 = @splat(0);
+            const res = synthesizeAllocDetailed(gpa, io, &cfg, "hello there", &detail2);
+            try std.testing.expectError(error.HttpStatusError, res);
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&detail2, 0), "HTTP 500") != null);
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&detail2, 0), "voice not found") != null);
+
+            const huge = httpPostLimitedAlloc(gpa, io, huge_url, null, &.{}, "", 4096);
+            try std.testing.expectError(error.StreamTooLong, huge);
+
+            var worker = try SpeechWorker.init(gpa, io);
+            defer worker.deinit();
+            try worker.enqueueTts(cfg, "this will fail");
+            var err_buf: [96]u8 = @splat(0);
+            var waited: usize = 0;
+            var status = worker.snapshotStatus(&err_buf);
+            while (status.failed_jobs == 0 and waited < 400) : (waited += 1) {
+                std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
+                status = worker.snapshotStatus(&err_buf);
+            }
+            try std.testing.expectEqual(@as(u64, 1), status.failed_jobs);
+            try std.testing.expect(std.mem.indexOf(u8, status.last_error, "HTTP 500") != null);
+        }
+    }.property, .{ .trials = 2 });
+}
+
+test "ACP initialize v1/v2 then agent_message_chunk flows through chunker into TTS worker and playback" {
+    try prop.check({}, struct {
+        fn property(_: void, _: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+
+            var srv = try MockTtsServer.start(gpa, io);
+            defer srv.deinit();
+
+            var engine: acp.AcpEngine = .{};
+            defer engine.deinit(gpa);
+
+            const init_v1 = try engine.ingestLine(gpa,
+                \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"dusha","version":"1.0"}}}
+            );
+            _ = init_v1;
+            try std.testing.expectEqual(@as(u16, 1), engine.negotiated_protocol);
+            _ = try engine.ingestLine(gpa,
+                \\{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"dusha","version":"2.0"}}}
+            );
+            try std.testing.expectEqual(@as(u16, 2), engine.negotiated_protocol);
+
+            var cfg: core.settings.TtsSettings = .{ .enabled = true, .protocol = .openai };
+            const base_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{srv.port});
+            defer gpa.free(base_url);
+            cfg.setUrl(base_url);
+            cfg.setModel("irodori-tts");
+            cfg.setVoice("sophia");
+
+            const out = try engine.ingestLine(gpa,
+                \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello world. This tests the pipeline."}}}}
+            );
+            try std.testing.expect(out.speech_delta.len > 0);
+            try std.testing.expectEqual(core.avatar.ActivityState.talking, out.activity);
+
+            var chunker: SpeechChunker = .{};
+            defer chunker.deinit(gpa);
+            var sentences: std.ArrayList([]u8) = .empty;
+            defer {
+                for (sentences.items) |s| gpa.free(s);
+                sentences.deinit(gpa);
+            }
+            try chunker.pushDelta(gpa, out.speech_delta, &sentences);
+            try chunker.flush(gpa, &sentences);
+            try std.testing.expectEqual(@as(usize, 2), sentences.items.len);
+
+            var worker = try SpeechWorker.init(gpa, io);
+            defer worker.deinit();
+            for (sentences.items) |s| {
+                try worker.enqueueTts(cfg, s);
+            }
+
+            var clips: std.ArrayList(pcm.DecodedAudio) = .empty;
+            defer {
+                for (clips.items) |*c| c.deinit(gpa);
+                clips.deinit(gpa);
+            }
+            var waited: usize = 0;
+            while (clips.items.len < 2 and waited < 400) : (waited += 1) {
+                try worker.drainReadyClips(&clips);
+                if (clips.items.len < 2) std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
+            }
+            try std.testing.expectEqual(@as(usize, 2), clips.items.len);
+
+            var timeline: player.PlaybackTimeline = .fromMotionSettings(.{});
+            defer timeline.deinit(gpa);
+            for (clips.items) |clip| {
+                try timeline.enqueueClip(gpa, clip);
+            }
+            clips.clearRetainingCapacity();
+
+            const started = timeline.takeNewlyStartedClip() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(u32, 24000), started.sample_rate);
+            try std.testing.expectEqual(@as(usize, 8), started.samples.len);
+            for (0..200) |_| {
+                _ = timeline.step(gpa, 0.05);
+                if (timeline.queuedCount() == 0) break;
+            }
+            try std.testing.expectEqual(@as(usize, 0), timeline.queuedCount());
+
+            var err_buf: [96]u8 = @splat(0);
+            const status = worker.snapshotStatus(&err_buf);
+            try std.testing.expectEqual(@as(u64, 2), status.completed_clips);
+            try std.testing.expectEqual(@as(u64, 0), status.failed_jobs);
+
+            try worker.enqueueTts(cfg, "cancel me");
+            worker.cancelAll();
+            var err_buf2: [96]u8 = @splat(0);
+            const after_cancel = worker.snapshotStatus(&err_buf2);
+            try std.testing.expectEqual(@as(usize, 0), after_cancel.pending_jobs);
+        }
+    }.property, .{ .trials = 2 });
 }

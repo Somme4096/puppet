@@ -888,6 +888,13 @@ pub const DesktopApp = struct {
         return if (len > 0) self.video_driver_buf[0..len] else "unknown";
     }
 
+    /// Byte length of `sample_count` f32 samples as c_int, null if it does not fit (usize math avoids narrow-type overflow).
+    pub fn audioChunkByteLen(sample_count: usize) ?c_int {
+        if (sample_count > std.math.maxInt(c_int) / @sizeOf(f32)) return null;
+        const byte_len: usize = sample_count * @sizeOf(f32);
+        return @intCast(byte_len);
+    }
+
     pub fn playAudioSamples(self: *DesktopApp, sample_rate: u32, samples: []const f32, volume: f32) void {
         if (sample_rate == 0 or samples.len == 0) return;
         const open_fn = self.lib.audio.SDL_OpenAudioDeviceStream orelse return;
@@ -903,19 +910,20 @@ pub const DesktopApp = struct {
             if (!self.audio_inited) return;
         }
 
+        const clamped_rate: u32 = @min(@max(sample_rate, 8000), 192000);
         const spec: abi.SDL_AudioSpec = .{
             .format = abi.SDL_AUDIO_F32,
             .channels = 1,
-            .freq = @intCast(sample_rate),
+            .freq = @intCast(clamped_rate),
         };
 
         if (self.audio_stream == null) {
             self.audio_stream = open_fn(abi.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null);
-            self.audio_sample_rate = if (self.audio_stream != null) sample_rate else 0;
-        } else if (self.audio_sample_rate != sample_rate) {
+            self.audio_sample_rate = if (self.audio_stream != null) clamped_rate else 0;
+        } else if (self.audio_sample_rate != clamped_rate) {
             if (self.lib.audio.SDL_SetAudioStreamFormat) |set_fmt| {
                 if (set_fmt(self.audio_stream.?, &spec, null)) {
-                    self.audio_sample_rate = sample_rate;
+                    self.audio_sample_rate = clamped_rate;
                 }
             }
         }
@@ -925,11 +933,12 @@ pub const DesktopApp = struct {
             _ = set_gain(stream, core.avatar.clampRange(volume, 0.0, 2.0));
         }
 
-        const max_chunk_samples: usize = 65536;
+        const max_chunk_samples: usize = 16384;
         var offset: usize = 0;
         while (offset < samples.len) {
-            const count = @min(max_chunk_samples, samples.len - offset);
-            const byte_len: c_int = @intCast(count * @sizeOf(f32));
+            const remaining = samples.len - offset;
+            const count: usize = @min(max_chunk_samples, remaining);
+            const byte_len = audioChunkByteLen(count) orelse break;
             _ = put_fn(stream, @ptrCast(samples[offset..].ptr), byte_len);
             offset += count;
         }
@@ -2053,6 +2062,27 @@ test "HitTestState head region and CursorTracker resolveHoverPoint detect statio
                 try std.testing.expect(pt_pass != null);
                 try std.testing.expect(hit.isPointInHead(pt_pass.?[0], pt_pass.?[1]));
             }
+        }
+    }.property, .{});
+}
+
+test "audioChunkByteLen never overflows for any clip size (regression for Test voice panic)" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const n: usize = switch (smith.valueRangeAtMost(u8, 0, 3)) {
+                0 => smith.valueRangeAtMost(u32, 0, 4096),
+                1 => smith.valueRangeAtMost(u32, 0, 16384),
+                2 => smith.valueRangeAtMost(u32, 0, 1 << 20),
+                else => smith.value(u64),
+            };
+            const byte_len = DesktopApp.audioChunkByteLen(n) orelse {
+                try std.testing.expect(n > std.math.maxInt(c_int) / @sizeOf(f32));
+                return;
+            };
+            try std.testing.expectEqual(@as(usize, n) * @sizeOf(f32), @as(usize, @intCast(byte_len)));
+            try std.testing.expect(byte_len >= 0);
+            try std.testing.expectEqual(@as(?c_int, 0), DesktopApp.audioChunkByteLen(0));
+            try std.testing.expectEqual(@as(?c_int, 65536 * 4), DesktopApp.audioChunkByteLen(16384 * 4));
         }
     }.property, .{});
 }

@@ -228,6 +228,83 @@ pub fn parseFrame(gpa: std.mem.Allocator, raw_line: []const u8) !ParsedFrame {
     return error.InvalidJsonRpcEnvelope;
 }
 
+pub const CompanionEventKind = enum {
+    input,
+    start,
+    tool,
+    chunk,
+    done,
+    err,
+    other,
+
+    pub fn fromString(raw: []const u8) CompanionEventKind {
+        if (std.mem.eql(u8, raw, "input")) return .input;
+        if (std.mem.eql(u8, raw, "start")) return .start;
+        if (std.mem.eql(u8, raw, "tool")) return .tool;
+        if (std.mem.eql(u8, raw, "chunk")) return .chunk;
+        if (std.mem.eql(u8, raw, "done")) return .done;
+        if (std.mem.eql(u8, raw, "error")) return .err;
+        return .other;
+    }
+};
+
+pub const CompanionEvent = struct {
+    kind: CompanionEventKind,
+    seq: ?u64 = null,
+    text: ?[]const u8 = null,
+    stop_reason: ?StopReason = null,
+    tool_status: ?ToolCallStatus = null,
+    message: ?[]const u8 = null,
+};
+
+pub const ParsedCompanionEvent = struct {
+    event: CompanionEvent,
+    parsed: std.json.Parsed(std.json.Value),
+
+    pub fn deinit(self: *ParsedCompanionEvent) void {
+        self.parsed.deinit();
+    }
+};
+
+pub fn parseCompanionEvent(gpa: std.mem.Allocator, raw_line: []const u8) !ParsedCompanionEvent {
+    const line = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (line.len == 0) return error.EmptyFrame;
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+    errdefer parsed.deinit();
+
+    if (parsed.value != .object) return error.InvalidCompanionEvent;
+    const obj = parsed.value.object;
+    const ev_name = getRequiredString(obj, "event") orelse return error.MissingEventField;
+
+    const seq: ?u64 = if (obj.get("seq")) |sv| switch (sv) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        else => null,
+    } else null;
+
+    const stop_reason: ?StopReason = if (getOptionalString(obj, "stop_reason") orelse getOptionalString(obj, "stopReason")) |sr|
+        if (sr.len > 0) StopReason.fromString(sr) else null
+    else
+        null;
+
+    const tool_status: ?ToolCallStatus = if (getOptionalString(obj, "status")) |st|
+        if (st.len > 0) ToolCallStatus.fromString(st) else null
+    else
+        null;
+
+    return .{
+        .event = .{
+            .kind = CompanionEventKind.fromString(ev_name),
+            .seq = seq,
+            .text = getOptionalString(obj, "text"),
+            .stop_reason = stop_reason,
+            .tool_status = tool_status,
+            .message = getOptionalString(obj, "message"),
+        },
+        .parsed = parsed,
+    };
+}
+
 pub fn serializeFrameAlloc(gpa: std.mem.Allocator, frame: Frame) ![]u8 {
     return std.json.Stringify.valueAlloc(gpa, frame, .{ .whitespace = .minified });
 }
@@ -1051,6 +1128,14 @@ test "protocol parses ACP v1/v2 initialize, session updates, permission requests
             const audio_blk = audio_su.update.agent_message.audio orelse return error.TestUnexpectedResult;
             try std.testing.expectEqualStrings("audio/wav", audio_blk.mime_type);
             try std.testing.expectEqualStrings("UklGRg==", audio_blk.data);
+
+            var comp_ev = try parseCompanionEvent(gpa,
+                \\{"seq":42,"channel_id":"discord:1","event":"chunk","text":"こんにちは"}
+            );
+            defer comp_ev.deinit();
+            try std.testing.expectEqual(CompanionEventKind.chunk, comp_ev.event.kind);
+            try std.testing.expectEqual(@as(?u64, 42), comp_ev.event.seq);
+            try std.testing.expectEqualStrings("こんにちは", comp_ev.event.text.?);
         }
     }.property, .{});
 }

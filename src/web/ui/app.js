@@ -501,7 +501,11 @@ async function flushSave() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(state.settings),
     });
-    applyConfigEnvelope(env);
+    // Only adopt the server revision here. Replacing state.settings with the
+    // echoed envelope would clobber edits made while the PUT was in flight.
+    if (env && typeof env.revision === "number") {
+      state.revision = env.revision;
+    }
     ok = true;
   } catch (err) {
     console.error("Save failed:", err);

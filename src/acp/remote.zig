@@ -524,14 +524,14 @@ pub const RemoteClient = struct {
     }
 
     pub fn stop(self: *RemoteClient) void {
-        self.stop_requested.store(true, .release);
+        const already_stopped = self.stop_requested.swap(true, .acq_rel);
         self.shutdownActiveStream();
 
         if (self.worker_thread) |t| {
             t.join();
             self.worker_thread = null;
         }
-        if (self.kind == .http) {
+        if (!already_stopped and self.kind == .http) {
             self.sendHttpDeleteBestEffort();
         }
         self.connected.store(false, .release);
@@ -727,10 +727,17 @@ pub const RemoteClient = struct {
     fn runHttpOnce(self: *RemoteClient) !void {
         const init_trimmed = trimFramePayload(self.init_payload);
         const init_status = try self.postJsonAndIngest(init_trimmed, true);
-        if (@backingInt(init_status) >= 400) return error.HttpStatusError;
+        if (@backingInt(init_status) >= 400 and
+            init_status != .method_not_allowed and
+            init_status != .not_implemented)
+        {
+            return error.HttpStatusError;
+        }
         if (self.stop_requested.load(.acquire)) return;
 
-        self.connected.store(true, .release);
+        if (@backingInt(init_status) < 400) {
+            self.connected.store(true, .release);
+        }
         try self.openSseStream();
     }
 
@@ -867,6 +874,8 @@ pub const RemoteClient = struct {
         if (response.head.status != .ok) return error.HttpStatusError;
         if (!isEventStreamContentType(response.head.content_type)) return error.InvalidContentType;
 
+        self.connected.store(true, .release);
+
         var transfer_buf: [8192]u8 = undefined;
         const body_reader = response.reader(&transfer_buf);
         try self.consumeSseReader(body_reader);
@@ -882,11 +891,13 @@ pub const RemoteClient = struct {
             events.deinit(self.gpa);
         }
 
-        var chunk: [4096]u8 = undefined;
         while (!self.stop_requested.load(.acquire)) {
-            const n = reader.readSliceShort(&chunk) catch break;
-            if (n == 0) break;
-            parser.pushBytes(self.gpa, chunk[0..n], &events) catch continue;
+            const bytes = reader.peekGreedy(1) catch break;
+            parser.pushBytes(self.gpa, bytes, &events) catch {
+                reader.toss(bytes.len);
+                continue;
+            };
+            reader.toss(bytes.len);
             self.flushSseEvents(&parser, &events);
         }
         parser.flush(self.gpa, &events) catch {};
@@ -1115,7 +1126,7 @@ test "RemoteClient connects over WebSocket and Streamable HTTP+SSE against local
                     var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
                     var req = http_srv.receiveHead() catch return;
 
-                    var it = req.head.iterateHeaders();
+                    var it = req.iterateHeaders();
                     while (it.next()) |h| {
                         if (std.ascii.eqlIgnoreCase(h.name, "authorization") and
                             std.mem.eql(u8, h.value, "Bearer secret-tok"))
@@ -1164,7 +1175,7 @@ test "RemoteClient connects over WebSocket and Streamable HTTP+SSE against local
                         handled += 1;
 
                         var conn_id_ok = false;
-                        var it = req.head.iterateHeaders();
+                        var it = req.iterateHeaders();
                         while (it.next()) |h| {
                             if (std.ascii.eqlIgnoreCase(h.name, "authorization") and
                                 std.mem.eql(u8, h.value, "Bearer secret-tok"))
@@ -1268,8 +1279,16 @@ test "RemoteClient connects over WebSocket and Streamable HTTP+SSE against local
             }
             try std.testing.expect(srv_state.saw_reply.load(.acquire));
 
-            srv_state.stop.store(true, .release);
-            client.stop();
+            if (mode == .http) {
+                client.stop();
+                srv_state.stop.store(true, .release);
+            } else {
+                srv_state.stop.store(true, .release);
+                client.stop();
+            }
+            if (std.Io.net.IpAddress.parse("127.0.0.1", port)) |wake_addr| {
+                if (wake_addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+            } else |_| {}
             th.join();
 
             if (mode == .http) {
@@ -1277,5 +1296,105 @@ test "RemoteClient connects over WebSocket and Streamable HTTP+SSE against local
                 try std.testing.expect(srv_state.saw_delete.load(.acquire));
             }
         }
-    }.property, .{});
+    }.property, .{ .trials = 4 });
+}
+
+test "RemoteClient HTTP falls back to passive chunked SSE on 405 and delivers live events immediately" {
+    try prop.check({}, struct {
+        fn property(_: void, _: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+
+            const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            var listener = try addr.listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            const port = listener.socket.address.getPort();
+
+            const PassiveServer = struct {
+                io: std.Io,
+                listener: *std.Io.net.Server,
+                stop: std.atomic.Value(bool) = .init(false),
+                saw_auth: std.atomic.Value(bool) = .init(false),
+
+                fn run(st: *@This()) void {
+                    var handled: usize = 0;
+                    while (handled < 2 and !st.stop.load(.acquire)) {
+                        var stream = st.listener.accept(st.io) catch return;
+                        defer stream.close(st.io);
+                        var rbuf: [4096]u8 = undefined;
+                        var wbuf: [4096]u8 = undefined;
+                        var sr = stream.reader(st.io, &rbuf);
+                        var sw = stream.writer(st.io, &wbuf);
+                        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+                        var req = http_srv.receiveHead() catch continue;
+                        handled += 1;
+
+                        var it = req.iterateHeaders();
+                        while (it.next()) |h| {
+                            if (std.ascii.eqlIgnoreCase(h.name, "authorization") and
+                                std.mem.eql(u8, h.value, "Bearer pass-tok"))
+                            {
+                                st.saw_auth.store(true, .release);
+                            }
+                        }
+
+                        if (req.head.method == .POST) {
+                            var tbuf: [1024]u8 = undefined;
+                            const br = req.readerExpectNone(&tbuf);
+                            var discard_buf: [1024]u8 = undefined;
+                            _ = br.readSliceShort(&discard_buf) catch 0;
+                            req.respond("{\"detail\":\"Method Not Allowed\"}", .{
+                                .status = .method_not_allowed,
+                                .keep_alive = false,
+                                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                            }) catch return;
+                        } else if (req.head.method == .GET) {
+                            const ev_payload = "data: {\"seq\":1,\"event\":\"chunk\",\"text\":\"live-sse\"}\n\n";
+                            var hdr_buf: [256]u8 = undefined;
+                            const wire = std.fmt.bufPrint(
+                                &hdr_buf,
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream; charset=utf-8\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n{s}\r\n",
+                                .{ ev_payload.len, ev_payload },
+                            ) catch return;
+                            sw.interface.writeAll(wire) catch return;
+                            sw.interface.flush() catch return;
+                            // Keep stream open without closing to verify immediate streaming delivery.
+                            while (!st.stop.load(.acquire)) {
+                                std.Io.sleep(st.io, .fromMilliseconds(10), .awake) catch break;
+                            }
+                        }
+                    }
+                }
+            };
+
+            var srv: PassiveServer = .{ .io = io, .listener = &listener };
+            const th = try std.Thread.spawn(.{}, PassiveServer.run, .{&srv});
+
+            var capture: TestCaptureSink = .{};
+            defer capture.deinit(gpa);
+
+            const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/events?history=0", .{port});
+            defer gpa.free(url);
+
+            const client = try RemoteClient.start(gpa, io, capture.sink(), .{
+                .kind = .http,
+                .url = url,
+                .auth_token = "pass-tok",
+            });
+            defer client.deinit();
+
+            var waited: usize = 0;
+            while (waited < 400 and capture.count(io) == 0) : (waited += 1) {
+                try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+            }
+
+            try std.testing.expect(srv.saw_auth.load(.acquire));
+            try std.testing.expect(client.isConnected());
+            try std.testing.expect(capture.contains(io, "\"live-sse\""));
+
+            srv.stop.store(true, .release);
+            client.stop();
+            th.join();
+        }
+    }.property, .{ .trials = 1 });
 }

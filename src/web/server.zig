@@ -476,8 +476,11 @@ pub const ConfigServer = struct {
                 respondJsonError(req, .method_not_allowed, "Method not allowed", null, keep_alive);
                 return true;
             }
-            const body = readRequestBodyAlloc(self.gpa, req) catch {
-                respondJsonError(req, .bad_request, "Failed to read request body", null, false);
+            const body = readRequestBodyWithLimitAlloc(self.gpa, req, 4096) catch |err| {
+                switch (err) {
+                    error.StreamTooLong => respondJsonError(req, .payload_too_large, "Payload too large", null, false),
+                    else => respondJsonError(req, .bad_request, "Failed to read request body", null, false),
+                }
                 return false;
             };
             defer self.gpa.free(body);

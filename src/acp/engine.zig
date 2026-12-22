@@ -28,6 +28,8 @@ pub const AcpEngine = struct {
     compacting: bool = false,
     speech_active: bool = false,
     turn_received_audio: bool = false,
+    turn_received_chunk: bool = false,
+    last_companion_seq: ?u64 = null,
     auto_approve_readonly: bool = false,
     negotiated_protocol: u16 = protocol.protocol_v2,
     processed_frames: u64 = 0,
@@ -97,11 +99,23 @@ pub const AcpEngine = struct {
         const line = std.mem.trim(u8, raw_line, " \t\r\n");
         if (line.len == 0) return self.snapshot();
 
-        var parsed = try protocol.parseFrame(gpa, line);
-        defer parsed.deinit();
+        var parsed_rpc: ?protocol.ParsedFrame = null;
+        var parsed_comp: ?protocol.ParsedCompanionEvent = null;
+        defer if (parsed_rpc) |*p| p.deinit();
+        defer if (parsed_comp) |*p| p.deinit();
+
+        if (protocol.parseFrame(gpa, line)) |pf| {
+            parsed_rpc = pf;
+        } else |rpc_err| {
+            if (protocol.parseCompanionEvent(gpa, line)) |ce| {
+                parsed_comp = ce;
+            } else |_| {
+                return rpc_err;
+            }
+        }
         self.processed_frames +|= 1;
 
-        var out = switch (parsed.frame) {
+        var out = if (parsed_rpc) |pf| switch (pf.frame) {
             .notification => |note| blk: {
                 const method = protocol.Method.fromString(note.method);
                 if (method == .session_update) {
@@ -139,7 +153,7 @@ pub const AcpEngine = struct {
                 break :blk self.snapshot();
             },
             .error_response => self.snapshot(),
-        };
+        } else self.onCompanionEvent(parsed_comp.?.event);
         if (out.speech_delta.len > 0) {
             self.speech_buf.clearRetainingCapacity();
             try self.speech_buf.appendSlice(gpa, out.speech_delta);
@@ -155,6 +169,65 @@ pub const AcpEngine = struct {
             out.audio_base64 = self.audio_data_buf.items;
         }
         return out;
+    }
+
+    pub fn onCompanionEvent(self: *AcpEngine, ev: protocol.CompanionEvent) IngestOutput {
+        if (ev.seq) |seq| {
+            if (self.last_companion_seq) |prev| {
+                if (seq <= prev) return self.snapshot();
+            }
+            self.last_companion_seq = seq;
+        }
+
+        switch (ev.kind) {
+            .input => {
+                self.turn_received_chunk = false;
+                return self.onSessionUpdate(.user_message);
+            },
+            .start => {
+                self.turn_received_chunk = false;
+                return self.onSessionUpdate(.{ .state_update = .{ .state = .running } });
+            },
+            .tool => {
+                return self.onSessionUpdate(.{ .tool_call = .{
+                    .is_new = false,
+                    .status = ev.tool_status orelse .in_progress,
+                } });
+            },
+            .chunk => {
+                const txt = ev.text orelse "";
+                if (txt.len > 0) self.turn_received_chunk = true;
+                return self.onSessionUpdate(.{ .agent_message = .{
+                    .text = if (txt.len > 0) txt else null,
+                } });
+            },
+            .done => {
+                const had_chunks = self.turn_received_chunk;
+                self.turn_received_chunk = false;
+                var out = self.onSessionUpdate(.{ .state_update = .{
+                    .state = .idle,
+                    .stop_reason = ev.stop_reason orelse .end_turn,
+                } });
+                if (!had_chunks) {
+                    if (ev.text) |txt| {
+                        if (txt.len > 0) {
+                            out.speech_delta = txt;
+                            out.wake_active = true;
+                        }
+                    }
+                }
+                return out;
+            },
+            .err => {
+                self.turn_received_chunk = false;
+                var out = self.onSessionUpdate(.{ .notice = .error_severity });
+                out.turn_finished = true;
+                return out;
+            },
+            .other => {
+                return self.onSessionUpdate(.{ .other = "companion_event" });
+            },
+        }
     }
 
     pub fn onSessionUpdate(self: *AcpEngine, update: protocol.SessionUpdate) IngestOutput {
@@ -550,23 +623,25 @@ const ReaderWorkerCtx = struct {
     io: std.Io,
     stdout: std.Io.File,
     inbox: *AcpInbox,
+    alive: std.atomic.Value(bool) = .init(true),
 };
 
 fn readerWorkerMain(ctx: *ReaderWorkerCtx) void {
+    defer ctx.alive.store(false, .release);
     var io_buf: [16384]u8 = undefined;
     var fr = ctx.stdout.readerStreaming(ctx.io, &io_buf);
     const reader = &fr.interface;
     var line_buf: protocol.LineBuffer = .{ .max_line_bytes = 8 * 1024 * 1024 };
     defer line_buf.deinit(ctx.gpa);
 
-    var chunk: [8192]u8 = undefined;
     while (true) {
-        const n = reader.readSliceShort(&chunk) catch break;
-        if (n == 0) break;
-        line_buf.pushBytes(ctx.gpa, chunk[0..n]) catch {
+        const bytes = reader.peekGreedy(1) catch break;
+        line_buf.pushBytes(ctx.gpa, bytes) catch {
+            reader.toss(bytes.len);
             line_buf.clear();
             continue;
         };
+        reader.toss(bytes.len);
         while (line_buf.nextLineAlloc(ctx.gpa) catch null) |line| {
             defer ctx.gpa.free(line);
             const trimmed = std.mem.trim(u8, line, " \t\r");
@@ -621,8 +696,17 @@ pub const AcpRunner = struct {
         self.stop();
     }
 
-    pub fn isRunning(self: *const AcpRunner) bool {
+    fn hasActiveTransport(self: *const AcpRunner) bool {
         return self.child != null or self.remote_client != null;
+    }
+
+    pub fn isRunning(self: *const AcpRunner) bool {
+        if (self.remote_client) |rc| return rc.isConnected();
+        if (self.child != null) {
+            if (self.reader_ctx) |ctx| return ctx.alive.load(.acquire);
+            return true;
+        }
+        return false;
     }
 
     pub fn activeCommand(self: *const AcpRunner) []const u8 {
@@ -694,7 +778,7 @@ pub const AcpRunner = struct {
         client_version: []const u8,
     ) void {
         if (!cfg.enabled) {
-            if (self.isRunning()) self.stop();
+            if (self.hasActiveTransport()) self.stop();
             return;
         }
 
@@ -708,7 +792,7 @@ pub const AcpRunner = struct {
                 const desired_url = std.mem.trim(u8, cfg.url(), " \t\r\n");
                 const desired_auth = std.mem.trim(u8, cfg.authToken(), " \t\r\n");
                 if (desired_url.len == 0) {
-                    if (self.isRunning()) self.stop();
+                    if (self.hasActiveTransport()) self.stop();
                     return;
                 }
                 if (self.remote_client != null and
@@ -757,7 +841,7 @@ pub const AcpRunner = struct {
         const desired_cwd = std.mem.trim(u8, cfg.cwd(), " \t\r\n");
 
         if (desired_cmd.len == 0) {
-            if (self.isRunning()) self.stop();
+            if (self.hasActiveTransport()) self.stop();
             return;
         }
 
@@ -910,4 +994,100 @@ test "AcpInbox enforces bounded FIFO queue across single lines and multiline chu
             try std.testing.expectEqual(@as(usize, @min(@as(usize, cap), 2 + @as(usize, extra))), drained.items.len);
         }
     }.property, .{});
+}
+
+test "AcpEngine ingests companion SSE events, deduplicates seq, and handles non-streamed done text" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            var engine: AcpEngine = .{};
+            defer engine.deinit(gpa);
+
+            const base_seq: u64 = smith.valueRangeAtMost(u32, 1, 10000);
+            const input_ev = try std.fmt.allocPrint(
+                gpa,
+                "{{\"seq\":{d},\"event\":\"input\",\"source\":\"discord\",\"text\":\"hi\"}}",
+                .{base_seq},
+            );
+            defer gpa.free(input_ev);
+            const out_in = try engine.ingestLine(gpa, input_ev);
+            try std.testing.expectEqual(core.avatar.ActivityState.thinking, out_in.activity);
+            try std.testing.expectEqual(core.avatar.Emotion.curious, out_in.emotion);
+
+            const chunk_ev = try std.fmt.allocPrint(
+                gpa,
+                "{{\"seq\":{d},\"event\":\"chunk\",\"text\":\"ご主人さま、こんにちは！\"}}",
+                .{base_seq + 1},
+            );
+            defer gpa.free(chunk_ev);
+            const out_chunk = try engine.ingestLine(gpa, chunk_ev);
+            try std.testing.expectEqual(core.avatar.ActivityState.talking, out_chunk.activity);
+            try std.testing.expectEqualStrings("ご主人さま、こんにちは！", out_chunk.speech_delta);
+
+            // Replayed seq must not re-emit speech.
+            const out_dup = try engine.ingestLine(gpa, chunk_ev);
+            try std.testing.expectEqualStrings("", out_dup.speech_delta);
+
+            const done_ev = try std.fmt.allocPrint(
+                gpa,
+                "{{\"seq\":{d},\"event\":\"done\",\"stop_reason\":\"end_turn\",\"text\":\"ご主人さま、こんにちは！\"}}",
+                .{base_seq + 2},
+            );
+            defer gpa.free(done_ev);
+            const out_done = try engine.ingestLine(gpa, done_ev);
+            try std.testing.expect(out_done.turn_finished);
+            try std.testing.expectEqual(core.avatar.ActivityState.idle, out_done.activity);
+            try std.testing.expectEqual(core.avatar.Emotion.happy, out_done.emotion);
+            try std.testing.expectEqualStrings("", out_done.speech_delta);
+
+            // Non-streamed turn with only done.text should still emit speech_delta.
+            const solo_done = try std.fmt.allocPrint(
+                gpa,
+                "{{\"seq\":{d},\"event\":\"done\",\"stop_reason\":\"end_turn\",\"text\":\"お帰りなさい！\"}}",
+                .{base_seq + 3},
+            );
+            defer gpa.free(solo_done);
+            const out_solo = try engine.ingestLine(gpa, solo_done);
+            try std.testing.expect(out_solo.turn_finished);
+            try std.testing.expectEqualStrings("お帰りなさい！", out_solo.speech_delta);
+        }
+    }.property, .{});
+}
+
+test "AcpRunner stdio reader streams short JSON-RPC frames immediately without waiting for EOF" {
+    try prop.check({}, struct {
+        fn property(_: void, _: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+
+            var inbox: AcpInbox = .{};
+            defer inbox.deinit(gpa);
+            var runner = AcpRunner.init(gpa, io, &inbox);
+            defer runner.deinit();
+
+            var cfg: core.settings.AcpSettings = .{
+                .enabled = true,
+                .transport = .stdio,
+                .protocol = .auto,
+            };
+            cfg.setCommand("read line; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'; exec cat");
+            runner.syncSettings(&cfg, "puppet", "0.1.0");
+
+            var drained: std.ArrayList([]u8) = .empty;
+            defer {
+                for (drained.items) |l| gpa.free(l);
+                drained.deinit(gpa);
+            }
+            var waited: usize = 0;
+            while (drained.items.len == 0 and waited < 400) : (waited += 1) {
+                try inbox.drain(gpa, io, &drained);
+                if (drained.items.len == 0) {
+                    std.Io.sleep(io, .fromMilliseconds(5), .awake) catch break;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), drained.items.len);
+            try std.testing.expect(std.mem.indexOf(u8, drained.items[0], "\"protocolVersion\":1") != null);
+            try std.testing.expect(runner.isRunning());
+        }
+    }.property, .{ .trials = 1 });
 }

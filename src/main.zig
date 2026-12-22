@@ -718,6 +718,7 @@ fn runDesktop(
     var last_disk_poll_ms: u64 = prev_ticks;
     var trimmed_after_render_gen: u64 = 0;
     var prev_headpat_active = false;
+    var prev_tts_failed_jobs: u64 = 0;
     while (app.running) {
         const now_ticks = app.lib.syms.SDL_GetTicks();
         const dt_ms = now_ticks -| prev_ticks;
@@ -906,6 +907,15 @@ fn runDesktop(
             @floatFromInt(snap.target_fps);
         smoothed_fps = if (smoothed_fps <= 0.0) inst_fps else smoothed_fps * 0.85 + inst_fps * 0.15;
 
+        var tts_err_buf: [96]u8 = @splat(0);
+        const tts_status = speech_worker.snapshotStatus(&tts_err_buf);
+        if (tts_status.failed_jobs > prev_tts_failed_jobs) {
+            prev_tts_failed_jobs = tts_status.failed_jobs;
+            if (tts_status.last_error.len > 0) {
+                printStderr(io, "puppet tts error: {s}\n", .{tts_status.last_error}) catch {};
+            }
+        }
+
         config_store.updateStatus(io, .{
             .fps = smoothed_fps,
             .target_fps = snap.target_fps,
@@ -924,6 +934,11 @@ fn runDesktop(
             .acp_running = acp_runner.isRunning(),
             .acp_protocol = rt.acp_engine.negotiated_protocol,
             .acp_processed_frames = rt.acp_engine.processed_frames,
+            .tts_pending_jobs = tts_status.pending_jobs,
+            .tts_completed_clips = tts_status.completed_clips,
+            .tts_failed_jobs = tts_status.failed_jobs,
+            .tts_last_error = tts_status.last_error,
+            .tts_playing = rt.isAudioPlaying(),
         });
 
         if (rt.active_model_kind == .live2d and rt.live2d_avatar.hasCpuTexturePixels()) {

@@ -30,6 +30,11 @@ pub const RuntimeStatus = struct {
     acp_running: bool = false,
     acp_protocol: u16 = 2,
     acp_processed_frames: u64 = 0,
+    tts_pending_jobs: usize = 0,
+    tts_completed_clips: u64 = 0,
+    tts_failed_jobs: u64 = 0,
+    tts_last_error: []const u8 = "",
+    tts_playing: bool = false,
 };
 
 pub const StatusSnapshot = struct {
@@ -50,6 +55,11 @@ pub const StatusSnapshot = struct {
     acp_running: bool = false,
     acp_protocol: u16 = 2,
     acp_processed_frames: u64 = 0,
+    tts_pending_jobs: usize = 0,
+    tts_completed_clips: u64 = 0,
+    tts_failed_jobs: u64 = 0,
+    tts_last_error: []const u8 = "",
+    tts_playing: bool = false,
 };
 
 pub const PendingActions = struct {
@@ -59,7 +69,7 @@ pub const PendingActions = struct {
     reset_view: bool = false,
     reset_acp: bool = false,
     shutdown: bool = false,
-    tts_test_buf: [256]u8 = @splat(0),
+    tts_test_buf: [1024]u8 = @splat(0),
     tts_test_len: usize = 0,
 
     pub fn ttsTestText(self: *const PendingActions) []const u8 {
@@ -90,7 +100,7 @@ pub const ConfigStore = struct {
     pending_reset_view: bool = false,
     pending_reset_acp: bool = false,
     pending_shutdown: bool = false,
-    pending_tts_test_buf: [256]u8 = @splat(0),
+    pending_tts_test_buf: [1024]u8 = @splat(0),
     pending_tts_test_len: usize = 0,
     fps: f32 = 0.0,
     target_fps: u16 = 60,
@@ -112,6 +122,12 @@ pub const ConfigStore = struct {
     acp_running: bool = false,
     acp_protocol: u16 = 2,
     acp_processed_frames: u64 = 0,
+    tts_pending_jobs: usize = 0,
+    tts_completed_clips: u64 = 0,
+    tts_failed_jobs: u64 = 0,
+    tts_last_error_buf: [96]u8 = @splat(0),
+    tts_last_error_len: usize = 0,
+    tts_playing: bool = false,
 
     pub fn initFromDir(
         gpa: std.mem.Allocator,
@@ -205,6 +221,7 @@ pub const ConfigStore = struct {
         model_path: [core.settings.path_capacity]u8 = undefined,
         requested_path: [core.settings.path_capacity]u8 = undefined,
         cubism_path: [core.settings.path_capacity]u8 = undefined,
+        tts_last_error: [96]u8 = undefined,
     };
 
     fn statusUnlocked(self: *const ConfigStore, scratch: *StatusScratchBuffers) RuntimeStatus {
@@ -219,6 +236,10 @@ pub const ConfigStore = struct {
         const cub_len = @min(self.cubism_lib_path_len, scratch.cubism_path.len);
         if (cub_len > 0) {
             @memcpy(scratch.cubism_path[0..cub_len], self.cubism_lib_path_buf[0..cub_len]);
+        }
+        const tts_err_len = @min(self.tts_last_error_len, scratch.tts_last_error.len);
+        if (tts_err_len > 0) {
+            @memcpy(scratch.tts_last_error[0..tts_err_len], self.tts_last_error_buf[0..tts_err_len]);
         }
         return .{
             .fps = self.fps,
@@ -238,6 +259,11 @@ pub const ConfigStore = struct {
             .acp_running = self.acp_running,
             .acp_protocol = self.acp_protocol,
             .acp_processed_frames = self.acp_processed_frames,
+            .tts_pending_jobs = self.tts_pending_jobs,
+            .tts_completed_clips = self.tts_completed_clips,
+            .tts_failed_jobs = self.tts_failed_jobs,
+            .tts_last_error = scratch.tts_last_error[0..tts_err_len],
+            .tts_playing = self.tts_playing,
         };
     }
 
@@ -556,7 +582,7 @@ pub const ConfigStore = struct {
         if (trimmed.len == 0) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const len = @min(trimmed.len, self.pending_tts_test_buf.len);
+        const len = utf8TruncateLen(trimmed, self.pending_tts_test_buf.len);
         @memcpy(self.pending_tts_test_buf[0..len], trimmed[0..len]);
         self.pending_tts_test_len = len;
     }
@@ -572,8 +598,13 @@ pub const ConfigStore = struct {
         while (check_it.next()) |raw| {
             const trimmed = std.mem.trim(u8, raw, " \t\r");
             if (trimmed.len == 0) continue;
-            var pf = try acp.protocol.parseFrame(gpa, trimmed);
-            pf.deinit();
+            if (acp.protocol.parseFrame(gpa, trimmed)) |pf_val| {
+                var pf = pf_val;
+                pf.deinit();
+            } else |rpc_err| {
+                var ce = acp.protocol.parseCompanionEvent(gpa, trimmed) catch return rpc_err;
+                ce.deinit();
+            }
             valid_lines += 1;
         }
         if (valid_lines == 0) return error.EmptyAcpPayload;
@@ -636,6 +667,13 @@ pub const ConfigStore = struct {
         self.acp_running = st.acp_running;
         self.acp_protocol = st.acp_protocol;
         self.acp_processed_frames = st.acp_processed_frames;
+        self.tts_pending_jobs = st.tts_pending_jobs;
+        self.tts_completed_clips = st.tts_completed_clips;
+        self.tts_failed_jobs = st.tts_failed_jobs;
+        const err_len = @min(st.tts_last_error.len, self.tts_last_error_buf.len);
+        if (err_len > 0) @memcpy(self.tts_last_error_buf[0..err_len], st.tts_last_error[0..err_len]);
+        self.tts_last_error_len = err_len;
+        self.tts_playing = st.tts_playing;
     }
 
     fn activateModelUnlocked(
@@ -820,6 +858,15 @@ pub const ConfigStore = struct {
         }
     }
 };
+
+fn utf8TruncateLen(s: []const u8, max_bytes: usize) usize {
+    if (s.len <= max_bytes) return s.len;
+    var cut = max_bytes;
+    while (cut > 0 and (s[cut] & 0xC0) == 0x80) {
+        cut -= 1;
+    }
+    return cut;
+}
 
 fn copyFixedPath(buf: *[core.settings.path_capacity]u8, out_len: *usize, value: []const u8) void {
     const len = @min(value.len, buf.len);
