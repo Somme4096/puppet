@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>puppet</title>
-  <link rel="stylesheet" href="/styles.css?v=11" />
+  <link rel="stylesheet" href="/styles.css?v=12" />
 </head>
 <body>
   <main class="sheet">
@@ -284,15 +284,11 @@
               <input type="checkbox" class="switch" id="chk-tts-segmentation" data-bool="tts.segmentation.enabled" />
             </label>
 
-            <div class="row row-stack" id="row-tts-seg-keywords">
-              <div class="row-top">
-                <label class="row-label" for="inp-tts-seg-keyword">Segmentation Keywords</label>
-                <div class="row-control">
-                  <input id="inp-tts-seg-keyword" type="text" class="text-input text-input-wide" placeholder="Add keyword (use \n for line break)" />
-                  <button type="button" class="btn" id="act-tts-seg-add">Add</button>
-                </div>
+            <div class="row" id="row-tts-seg-keywords">
+              <label class="row-label" for="inp-tts-seg-keywords">Segmentation Keywords</label>
+              <div class="row-control">
+                <input id="inp-tts-seg-keywords" type="text" class="text-input text-input-wide" placeholder="\n, ., !, ?, 。, ！, ？" />
               </div>
-              <div class="keyword-chips" id="tts-seg-chips" role="list"></div>
             </div>
 
             <div class="row">
@@ -315,6 +311,6 @@
     </div>
   </main>
 
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=7"></script>
 </body>
 </html>

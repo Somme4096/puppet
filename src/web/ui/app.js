@@ -32,9 +32,7 @@ const el = {
   inpTtsLanguage: document.getElementById("inp-tts-language"),
   chkTtsSegmentation: document.getElementById("chk-tts-segmentation"),
   rowTtsSegKeywords: document.getElementById("row-tts-seg-keywords"),
-  inpTtsSegKeyword: document.getElementById("inp-tts-seg-keyword"),
-  btnTtsSegAdd: document.getElementById("act-tts-seg-add"),
-  ttsSegChips: document.getElementById("tts-seg-chips"),
+  inpTtsSegKeywords: document.getElementById("inp-tts-seg-keywords"),
   inpTtsTest: document.getElementById("inp-tts-test"),
   btnTtsTest: document.getElementById("act-tts-test"),
   btnReload: document.getElementById("act-reload"),
@@ -126,42 +124,56 @@ function syncAcpTransportFields(transportRaw) {
   }
 }
 
-function escapeKeywordForDisplay(raw) {
+function escapeKeywordForField(raw) {
   return String(raw)
     .replace(/\\/g, "\\\\")
+    .replace(/,/g, "\\,")
     .replace(/\n/g, "\\n")
     .replace(/\r/g, "\\r")
     .replace(/\t/g, "\\t");
 }
 
-function unescapeKeywordInput(raw) {
-  let out = "";
-  for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === "\\" && i + 1 < raw.length) {
-      const next = raw[i + 1];
-      if (next === "n") {
-        out += "\n";
-        i += 1;
-        continue;
-      }
-      if (next === "r") {
-        out += "\r";
-        i += 1;
-        continue;
-      }
-      if (next === "t") {
-        out += "\t";
-        i += 1;
-        continue;
-      }
-      if (next === "\\") {
-        out += "\\";
-        i += 1;
-        continue;
-      }
+function formatSegmentationKeywordsField(list) {
+  if (!Array.isArray(list) || list.length === 0) return "";
+  return list.map(escapeKeywordForField).join(", ");
+}
+
+function parseSegmentationKeywordsField(raw) {
+  const out = [];
+  let cur = "";
+  let escaped = false;
+
+  const pushCurrent = () => {
+    const token = cur.replace(/^ +| +$/g, "");
+    if (token.length > 0 && !out.includes(token)) {
+      out.push(token);
     }
-    out += raw[i];
+    cur = "";
+  };
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      if (ch === "n") cur += "\n";
+      else if (ch === "r") cur += "\r";
+      else if (ch === "t") cur += "\t";
+      else if (ch === "," || ch === "\\") cur += ch;
+      else cur += "\\" + ch;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === ",") {
+      pushCurrent();
+      continue;
+    }
+    cur += ch;
   }
+  if (escaped) cur += "\\";
+  pushCurrent();
   return out;
 }
 
@@ -179,68 +191,15 @@ function ensureTtsSegmentation() {
   return state.settings.tts.segmentation;
 }
 
-function renderSegmentationKeywords() {
-  if (!el.ttsSegChips) return;
+function syncSegmentationControls() {
   const seg = state.settings?.tts?.segmentation;
   const enabled = Boolean(seg?.enabled ?? true);
   if (el.rowTtsSegKeywords) {
     el.rowTtsSegKeywords.hidden = !enabled;
   }
-
-  const list = Array.isArray(seg?.keywords) ? seg.keywords : [];
-  el.ttsSegChips.replaceChildren();
-  if (list.length === 0) {
-    const empty = document.createElement("span");
-    empty.className = "keyword-empty";
-    empty.textContent = "No keywords configured";
-    el.ttsSegChips.appendChild(empty);
-    return;
+  if (el.inpTtsSegKeywords && el.inpTtsSegKeywords !== document.activeElement) {
+    el.inpTtsSegKeywords.value = formatSegmentationKeywordsField(seg?.keywords);
   }
-
-  list.forEach((kw, idx) => {
-    const chip = document.createElement("span");
-    chip.className = "keyword-chip";
-    chip.setAttribute("role", "listitem");
-
-    const label = document.createElement("span");
-    label.textContent = escapeKeywordForDisplay(kw);
-
-    const rm = document.createElement("button");
-    rm.type = "button";
-    rm.className = "keyword-chip-remove";
-    rm.setAttribute("aria-label", `Remove ${escapeKeywordForDisplay(kw)}`);
-    rm.textContent = "×";
-    rm.addEventListener("click", () => {
-      const target = ensureTtsSegmentation();
-      if (!target) return;
-      const cur = target.keywords.slice();
-      cur.splice(idx, 1);
-      target.keywords = cur;
-      renderSegmentationKeywords();
-      scheduleSave();
-    });
-
-    chip.append(label, rm);
-    el.ttsSegChips.appendChild(chip);
-  });
-}
-
-function addSegmentationKeywordFromInput() {
-  const target = ensureTtsSegmentation();
-  if (!target || !el.inpTtsSegKeyword) return;
-  const raw = el.inpTtsSegKeyword.value;
-  if (!raw) return;
-  const decoded = unescapeKeywordInput(raw);
-  if (!decoded) return;
-
-  const cur = target.keywords.slice();
-  if (!cur.includes(decoded)) {
-    cur.push(decoded);
-    target.keywords = cur;
-    renderSegmentationKeywords();
-    scheduleSave();
-  }
-  el.inpTtsSegKeyword.value = "";
 }
 
 function syncTtsProviderFields(protocolRaw) {
@@ -358,7 +317,7 @@ function populateControls(settings) {
   syncOutputs(settings);
   syncAcpTransportFields(settings.acp?.transport);
   syncTtsProviderFields(settings.tts?.protocol);
-  renderSegmentationKeywords();
+  syncSegmentationControls();
 }
 
 function applyConfigEnvelope(envelope) {
@@ -672,18 +631,17 @@ function bindControls() {
       if (!state.settings) return;
       setByPath(state.settings, input.dataset.bool, input.checked);
       if (input.dataset.bool === "tts.segmentation.enabled") {
-        renderSegmentationKeywords();
+        syncSegmentationControls();
       }
       scheduleSave();
     });
   }
 
-  el.btnTtsSegAdd?.addEventListener("click", addSegmentationKeywordFromInput);
-  el.inpTtsSegKeyword?.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") {
-      ev.preventDefault();
-      addSegmentationKeywordFromInput();
-    }
+  el.inpTtsSegKeywords?.addEventListener("input", () => {
+    const target = ensureTtsSegmentation();
+    if (!target) return;
+    target.keywords = parseSegmentationKeywordsField(el.inpTtsSegKeywords.value);
+    scheduleSave();
   });
 
   for (const input of document.querySelectorAll("[data-str]")) {
