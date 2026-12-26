@@ -59,7 +59,7 @@ $ puppet
  / ____/ /_/ / ____/ ____/ /___  / /    
 /_/    \____/_/   /_/   /_____/ /_/
 
-Starting puppet v0.20.53...
+Starting puppet v0.20.54...
 
 Config: /var/home/somme/.config/puppet/config.toml (1 loaded file(s), bootstrapped=false)
 Display: driver=x11, Window size 450x600 at (64, 64), borderless=true, always_on_top=true, click_through=false

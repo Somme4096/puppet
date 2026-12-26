@@ -1,6 +1,6 @@
 .{
     .name = .puppet,
-    .version = "0.20.53",
+    .version = "0.20.54",
     .fingerprint = 0xfbfe21d604addf2f,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
