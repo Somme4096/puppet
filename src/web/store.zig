@@ -593,21 +593,23 @@ pub const ConfigStore = struct {
         io: std.Io,
         payload: []const u8,
     ) !usize {
-        var valid_lines: usize = 0;
-        var check_it = std.mem.splitScalar(u8, payload, '\n');
-        while (check_it.next()) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r");
-            if (trimmed.len == 0) continue;
-            if (acp.protocol.parseFrame(gpa, trimmed)) |pf_val| {
+        var unpacked: std.ArrayList([]u8) = .empty;
+        defer {
+            for (unpacked.items) |f| gpa.free(f);
+            unpacked.deinit(gpa);
+        }
+        _ = try acp.protocol.unpackPayloadFramesAlloc(gpa, payload, &unpacked);
+        if (unpacked.items.len == 0) return error.EmptyAcpPayload;
+
+        for (unpacked.items) |frame_str| {
+            if (acp.protocol.parseFrame(gpa, frame_str)) |pf_val| {
                 var pf = pf_val;
                 pf.deinit();
             } else |rpc_err| {
-                var ce = acp.protocol.parseCompanionEvent(gpa, trimmed) catch return rpc_err;
+                var ce = acp.protocol.parseCompanionEvent(gpa, frame_str) catch return rpc_err;
                 ce.deinit();
             }
-            valid_lines += 1;
         }
-        if (valid_lines == 0) return error.EmptyAcpPayload;
 
         const inbox_ptr = blk: {
             self.mutex.lockUncancelable(io);
@@ -615,7 +617,10 @@ pub const ConfigStore = struct {
             break :blk self.acp_inbox;
         };
         const inbox = inbox_ptr orelse return error.AcpInboxUnavailable;
-        return inbox.pushChunk(self.gpa, io, payload);
+        for (unpacked.items) |frame_str| {
+            try inbox.push(self.gpa, io, frame_str);
+        }
+        return unpacked.items.len;
     }
 
     pub fn takePendingActions(self: *ConfigStore, io: std.Io) PendingActions {

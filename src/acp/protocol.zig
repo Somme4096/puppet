@@ -315,6 +315,80 @@ pub fn serializeNdjsonAlloc(gpa: std.mem.Allocator, frame: Frame) ![]u8 {
     return appendNewlineAlloc(gpa, raw);
 }
 
+fn appendUnpackedJsonValue(
+    gpa: std.mem.Allocator,
+    val: std.json.Value,
+    raw_fallback: ?[]const u8,
+    out_frames: *std.ArrayList([]u8),
+) !usize {
+    switch (val) {
+        .object => {
+            const copy = if (raw_fallback) |raw|
+                try gpa.dupe(u8, raw)
+            else
+                try std.json.Stringify.valueAlloc(gpa, val, .{ .whitespace = .minified });
+            errdefer gpa.free(copy);
+            try out_frames.append(gpa, copy);
+            return 1;
+        },
+        .array => |arr| {
+            if (arr.items.len == 0) return error.InvalidJsonRpcEnvelope;
+            var added: usize = 0;
+            for (arr.items) |item| {
+                if (item != .object) return error.InvalidJsonRpcEnvelope;
+                const s = try std.json.Stringify.valueAlloc(gpa, item, .{ .whitespace = .minified });
+                errdefer gpa.free(s);
+                try out_frames.append(gpa, s);
+                added += 1;
+            }
+            return added;
+        },
+        else => return error.InvalidJsonRpcEnvelope,
+    }
+}
+
+pub fn unpackPayloadFramesAlloc(
+    gpa: std.mem.Allocator,
+    raw_payload: []const u8,
+    out_frames: *std.ArrayList([]u8),
+) !usize {
+    const trimmed = std.mem.trim(u8, raw_payload, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+
+    const base_len = out_frames.items.len;
+    errdefer {
+        for (out_frames.items[base_len..]) |f| gpa.free(f);
+        out_frames.shrinkRetainingCapacity(base_len);
+    }
+
+    if (std.json.parseFromSlice(std.json.Value, gpa, trimmed, .{})) |parsed_whole| {
+        defer parsed_whole.deinit();
+        return try appendUnpackedJsonValue(gpa, parsed_whole.value, trimmed, out_frames);
+    } else |whole_err| {
+        if (std.mem.indexOfScalar(u8, trimmed, '\n') == null) {
+            if (trimmed[0] == '[' or trimmed[0] == '{') return whole_err;
+        }
+    }
+
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, trimmed, '\n');
+    while (it.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0) continue;
+        if (line[0] == '[') {
+            var parsed_arr = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+            defer parsed_arr.deinit();
+            count += try appendUnpackedJsonValue(gpa, parsed_arr.value, null, out_frames);
+        } else {
+            const copy = try gpa.dupe(u8, line);
+            errdefer gpa.free(copy);
+            try out_frames.append(gpa, copy);
+            count += 1;
+        }
+    }
+    return count;
+}
+
 pub const LineBuffer = struct {
     buf: std.ArrayList(u8) = .empty,
     max_line_bytes: usize = 4 * 1024 * 1024,
@@ -492,6 +566,8 @@ pub const AudioContent = struct {
 };
 
 pub const AgentMessageContent = struct {
+    message_id: ?[]const u8 = null,
+    is_upsert: bool = false,
     text: ?[]const u8 = null,
     audio: ?AudioContent = null,
 };
@@ -968,8 +1044,11 @@ fn parseContentChunk(obj: std.json.ObjectMap) !ContentBlock {
 }
 
 fn parseMessageUpsertContent(obj: std.json.ObjectMap) !AgentMessageContent {
-    _ = getRequiredString(obj, "messageId") orelse return error.MissingMessageId;
-    var out: AgentMessageContent = .{};
+    const msg_id = getRequiredString(obj, "messageId") orelse return error.MissingMessageId;
+    var out: AgentMessageContent = .{
+        .message_id = msg_id,
+        .is_upsert = true,
+    };
     if (obj.get("content")) |cval| {
         if (cval == .array) {
             for (cval.array.items) |item| {
@@ -1136,6 +1215,17 @@ test "protocol parses ACP v1/v2 initialize, session updates, permission requests
             try std.testing.expectEqual(CompanionEventKind.chunk, comp_ev.event.kind);
             try std.testing.expectEqual(@as(?u64, 42), comp_ev.event.seq);
             try std.testing.expectEqualStrings("こんにちは", comp_ev.event.text.?);
+
+            var unpacked: std.ArrayList([]u8) = .empty;
+            defer {
+                for (unpacked.items) |f| gpa.free(f);
+                unpacked.deinit(gpa);
+            }
+            const pretty_json = "{\n  \"jsonrpc\": \"2.0\",\n  \"method\": \"session/cancel\"\n}";
+            try std.testing.expectEqual(@as(usize, 1), try unpackPayloadFramesAlloc(gpa, pretty_json, &unpacked));
+            const batch_json = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}},{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\"}]";
+            try std.testing.expectEqual(@as(usize, 2), try unpackPayloadFramesAlloc(gpa, batch_json, &unpacked));
+            try std.testing.expectEqual(@as(usize, 3), unpacked.items.len);
         }
     }.property, .{});
 }

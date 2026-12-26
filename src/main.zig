@@ -91,6 +91,10 @@ pub const StartupReport = struct {
     acp_running: bool = false,
     acp_command: []const u8 = "",
     acp_url: []const u8 = "",
+    tts_enabled: bool = false,
+    tts_protocol: puppet.core.settings.TtsProtocol = .openai,
+    tts_url: []const u8 = "",
+    tts_voice: []const u8 = "",
     webui_url: []const u8,
 };
 
@@ -195,6 +199,21 @@ pub fn formatVerboseStartupStatusAlloc(
             .{ report.acp_enabled, @tagName(report.acp_transport), @tagName(report.acp_protocol), report.acp_running, shown_url },
         );
     }
+
+    const shown_tts_url = if (report.tts_url.len > 0)
+        report.tts_url
+    else
+        puppet.audio.tts.defaultUrl(report.tts_protocol);
+    const shown_tts_voice = if (report.tts_voice.len > 0)
+        report.tts_voice
+    else blk: {
+        const def_voice = puppet.audio.tts.defaultVoice(report.tts_protocol);
+        break :blk if (def_voice.len > 0) def_voice else "(default)";
+    };
+    try w.print(
+        "TTS: enabled={any}, protocol={s}, voice={s}, url={s}\n",
+        .{ report.tts_enabled, @tagName(report.tts_protocol), shown_tts_voice, shown_tts_url },
+    );
 
     try w.print("WebUI launched at {s}\n", .{report.webui_url});
     return out.toOwnedSlice();
@@ -571,7 +590,7 @@ fn runDesktop(
 
     var acp_runner = puppet.acp.AcpRunner.init(gpa, io, &acp_inbox);
     defer acp_runner.deinit();
-    acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
+    _ = acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
 
     const config_loaded_files_count = config_store.loaded.loaded_files.len;
 
@@ -666,6 +685,10 @@ fn runDesktop(
             .acp_running = acp_runner.isRunning(),
             .acp_command = rt.settings.acp.command(),
             .acp_url = rt.settings.acp.url(),
+            .tts_enabled = rt.settings.tts.enabled,
+            .tts_protocol = rt.settings.tts.protocol,
+            .tts_url = rt.settings.tts.url(),
+            .tts_voice = rt.settings.tts.voice(),
             .webui_url = url,
         })) |banner| {
             defer gpa.free(banner);
@@ -725,6 +748,7 @@ fn runDesktop(
         const dt_ms = now_ticks -| prev_ticks;
         prev_ticks = now_ticks;
         const dt = @as(f32, @floatFromInt(@max(@as(u64, 1), @min(dt_ms, 250)))) / 1000.0;
+        const audio_dt = @as(f32, @floatFromInt(dt_ms)) / 1000.0;
 
         if (now_ticks -| last_disk_poll_ms >= 400) {
             last_disk_poll_ms = now_ticks;
@@ -745,10 +769,13 @@ fn runDesktop(
                     speech_chunker.clear();
                     speech_worker.enqueueDirectAudioBase64(out.audio_mime, out.audio_base64) catch {};
                 } else if (rt.settings.tts.enabled and !out.turn_received_audio) {
+                    if (out.speech_flush and out.speech_delta.len == 0) {
+                        speech_chunker.flush(gpa, &speech_sentences) catch {};
+                    }
                     if (out.speech_delta.len > 0) {
                         speech_chunker.pushDelta(gpa, out.speech_delta, &speech_sentences) catch {};
                     }
-                    if (out.turn_finished) {
+                    if (out.turn_finished or (out.speech_flush and out.speech_delta.len > 0)) {
                         speech_chunker.flush(gpa, &speech_sentences) catch {};
                     }
                     for (speech_sentences.items) |sentence| {
@@ -801,6 +828,7 @@ fn runDesktop(
             @memcpy(prev_cubism_buf[0..prev_cubism_len], prev_cubism_slice[0..prev_cubism_len]);
 
             const prev_kind = rt.settings.model.kind;
+            const prev_tts_enabled = rt.settings.tts.enabled;
 
             rt.applySettings(next_settings);
             speech_chunker.applyTtsSettings(&rt.settings.tts);
@@ -808,7 +836,20 @@ fn runDesktop(
             app.applySettingsSync();
             app.setAudioVolume(rt.settings.tts.volume);
             app.settings_changed = false;
-            acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
+            if (prev_tts_enabled and !rt.settings.tts.enabled) {
+                speech_chunker.clear();
+                speech_worker.cancelAll();
+                rt.clearAudioPlayback();
+                app.clearAudioPlayback();
+            }
+            const sync_outcome = acp_runner.syncSettings(&rt.settings.acp, "puppet", puppet.version);
+            if (sync_outcome != .unchanged) {
+                acp_inbox.clear(gpa, io);
+                rt.resetAcpState();
+                speech_chunker.clear();
+                speech_worker.cancelAll();
+                app.clearAudioPlayback();
+            }
 
             const next_path = rt.settings.model.modelPath();
             const path_changed = !std.mem.eql(u8, prev_path_buf[0..prev_len], next_path);
@@ -859,7 +900,20 @@ fn runDesktop(
         }
         const tts_test_text = actions.ttsTestText();
         if (tts_test_text.len > 0) {
-            speech_worker.enqueueTts(rt.settings.tts, tts_test_text) catch {};
+            var test_chunker: puppet.audio.tts.SpeechChunker = .{};
+            defer test_chunker.deinit(gpa);
+            test_chunker.applyTtsSettings(&rt.settings.tts);
+            test_chunker.pushDelta(gpa, tts_test_text, &speech_sentences) catch {};
+            test_chunker.flush(gpa, &speech_sentences) catch {};
+            if (speech_sentences.items.len == 0) {
+                speech_worker.enqueueTts(rt.settings.tts, tts_test_text) catch {};
+            } else {
+                for (speech_sentences.items) |sentence| {
+                    defer gpa.free(sentence);
+                    speech_worker.enqueueTts(rt.settings.tts, sentence) catch {};
+                }
+                speech_sentences.clearRetainingCapacity();
+            }
             app.pacer.markActivity(now_ticks);
         }
 
@@ -868,13 +922,13 @@ fn runDesktop(
             rt.enqueueAudioClip(clip) catch {};
         }
         ready_clips.clearRetainingCapacity();
-        if (rt.takeNewlyStartedAudioClip()) |started| {
+        while (rt.takeNextDeviceAudioClip(if (app.audio_stream != null) app.audio_sample_rate else 0)) |started| {
             app.playAudioSamples(started.sample_rate, started.samples, rt.settings.tts.volume);
             app.pacer.markActivity(now_ticks);
         }
 
         rt.setHeadHover(app.hovering_head);
-        const snap = rt.step(dt, now_ticks, app.cursor_gaze) catch |err| {
+        const snap = rt.stepWithAudioDelta(dt, audio_dt, now_ticks, app.cursor_gaze) catch |err| {
             emitFatalModelError(
                 gpa,
                 io,
@@ -887,7 +941,7 @@ fn runDesktop(
             );
             return error.FatalReported;
         };
-        if (rt.takeNewlyStartedAudioClip()) |started| {
+        while (rt.takeNextDeviceAudioClip(if (app.audio_stream != null) app.audio_sample_rate else 0)) |started| {
             app.playAudioSamples(started.sample_rate, started.samples, rt.settings.tts.volume);
             app.pacer.markActivity(now_ticks);
         }
@@ -1069,6 +1123,7 @@ test "formatStartupStatusAlloc formats banner, version, model line, window size,
             try std.testing.expect(std.mem.indexOf(u8, banner, "Model status: outcome=") != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, "Pacer: active=") != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, "ACP: enabled=") != null);
+            try std.testing.expect(std.mem.indexOf(u8, banner, "TTS: enabled=") != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, if (use_empty_path) "(built-in default Hiyori)" else model_path) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_size) != null);
             try std.testing.expect(std.mem.indexOf(u8, banner, expected_webui) != null);

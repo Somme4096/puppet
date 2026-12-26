@@ -921,6 +921,9 @@ pub const DesktopApp = struct {
             self.audio_stream = open_fn(abi.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, null, null);
             self.audio_sample_rate = if (self.audio_stream != null) clamped_rate else 0;
         } else if (self.audio_sample_rate != clamped_rate) {
+            if (self.lib.audio.SDL_FlushAudioStream) |flush_fn| {
+                _ = flush_fn(self.audio_stream.?);
+            }
             if (self.lib.audio.SDL_SetAudioStreamFormat) |set_fmt| {
                 if (set_fmt(self.audio_stream.?, &spec, null)) {
                     self.audio_sample_rate = clamped_rate;

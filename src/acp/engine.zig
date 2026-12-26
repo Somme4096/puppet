@@ -1,8 +1,11 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const prop = @import("prop");
 const core = @import("../core/mod.zig");
 const protocol = @import("protocol.zig");
 const remote = @import("remote.zig");
+
+const max_tracked_message_bytes: usize = 256 * 1024;
 
 pub const IngestOutput = struct {
     emotion: core.avatar.Emotion,
@@ -12,6 +15,7 @@ pub const IngestOutput = struct {
     audio_base64: []const u8 = "",
     turn_received_audio: bool = false,
     turn_finished: bool = false,
+    speech_flush: bool = false,
     cancelled: bool = false,
     speech_active: bool = false,
     wake_active: bool = false,
@@ -33,6 +37,9 @@ pub const AcpEngine = struct {
     auto_approve_readonly: bool = false,
     negotiated_protocol: u16 = protocol.protocol_v2,
     processed_frames: u64 = 0,
+    active_msg_id_buf: [128]u8 = @splat(0),
+    active_msg_id_len: usize = 0,
+    emitted_msg_buf: std.ArrayList(u8) = .empty,
     pending_replies: std.ArrayList([]u8) = .empty,
     speech_buf: std.ArrayList(u8) = .empty,
     audio_mime_buf: std.ArrayList(u8) = .empty,
@@ -41,6 +48,7 @@ pub const AcpEngine = struct {
     pub fn deinit(self: *AcpEngine, gpa: std.mem.Allocator) void {
         self.clearReplies(gpa);
         self.pending_replies.deinit(gpa);
+        self.emitted_msg_buf.deinit(gpa);
         self.speech_buf.deinit(gpa);
         self.audio_mime_buf.deinit(gpa);
         self.audio_data_buf.deinit(gpa);
@@ -58,6 +66,8 @@ pub const AcpEngine = struct {
         self.clearReplies(gpa);
         var replies = self.pending_replies;
         replies.clearRetainingCapacity();
+        var emitted = self.emitted_msg_buf;
+        emitted.clearRetainingCapacity();
         var speech = self.speech_buf;
         speech.clearRetainingCapacity();
         var audio_mime = self.audio_mime_buf;
@@ -66,11 +76,67 @@ pub const AcpEngine = struct {
         audio_data.clearRetainingCapacity();
         self.* = .{
             .auto_approve_readonly = keep_auto,
+            .emitted_msg_buf = emitted,
             .pending_replies = replies,
             .speech_buf = speech,
             .audio_mime_buf = audio_mime,
             .audio_data_buf = audio_data,
         };
+    }
+
+    fn clearTrackedMessage(self: *AcpEngine) void {
+        self.active_msg_id_len = 0;
+        self.emitted_msg_buf.clearRetainingCapacity();
+    }
+
+    fn activeMsgId(self: *const AcpEngine) []const u8 {
+        return self.active_msg_id_buf[0..@min(self.active_msg_id_len, self.active_msg_id_buf.len)];
+    }
+
+    fn setActiveMsgId(self: *AcpEngine, id: []const u8) void {
+        const len = @min(id.len, self.active_msg_id_buf.len);
+        if (len > 0) @memcpy(self.active_msg_id_buf[0..len], id[0..len]);
+        self.active_msg_id_len = len;
+    }
+
+    fn appendTrackedMessage(self: *AcpEngine, gpa: std.mem.Allocator, text: []const u8) void {
+        if (text.len == 0) return;
+        if (self.emitted_msg_buf.items.len + text.len > max_tracked_message_bytes) return;
+        self.emitted_msg_buf.appendSlice(gpa, text) catch {};
+    }
+
+    fn resolveMessageDelta(self: *AcpEngine, gpa: std.mem.Allocator, content: protocol.AgentMessageContent) []const u8 {
+        const txt = content.text orelse return "";
+        if (txt.len == 0) return "";
+        if (!content.is_upsert) {
+            self.appendTrackedMessage(gpa, txt);
+            return txt;
+        }
+
+        const msg_id = content.message_id orelse "";
+        if (self.active_msg_id_len > 0 and msg_id.len > 0 and !std.mem.eql(u8, self.activeMsgId(), msg_id)) {
+            self.emitted_msg_buf.clearRetainingCapacity();
+            self.setActiveMsgId(msg_id);
+        } else if (self.active_msg_id_len == 0 and msg_id.len > 0) {
+            self.setActiveMsgId(msg_id);
+        }
+
+        const prev = self.emitted_msg_buf.items;
+        if (prev.len > 0) {
+            if (std.mem.eql(u8, txt, prev)) return "";
+            if (txt.len > prev.len and std.mem.startsWith(u8, txt, prev)) {
+                const delta = txt[prev.len..];
+                self.appendTrackedMessage(gpa, delta);
+                return delta;
+            }
+            if (prev.len > txt.len and std.mem.startsWith(u8, prev, txt)) {
+                return "";
+            }
+        }
+
+        self.emitted_msg_buf.clearRetainingCapacity();
+        self.appendTrackedMessage(gpa, txt);
+        return txt;
     }
 
     pub fn takeNextReply(self: *AcpEngine) ?[]u8 {
@@ -121,7 +187,7 @@ pub const AcpEngine = struct {
                 if (method == .session_update) {
                     if (note.params) |p| {
                         const su = try protocol.UpdateSessionNotification.parse(p);
-                        break :blk self.onSessionUpdate(su.update);
+                        break :blk self.onSessionUpdateWithAllocator(gpa, su.update);
                     }
                 }
                 break :blk self.onClientMethod(method);
@@ -231,10 +297,29 @@ pub const AcpEngine = struct {
     }
 
     pub fn onSessionUpdate(self: *AcpEngine, update: protocol.SessionUpdate) IngestOutput {
+        return self.onSessionUpdateInner(null, update);
+    }
+
+    pub fn onSessionUpdateWithAllocator(
+        self: *AcpEngine,
+        gpa: std.mem.Allocator,
+        update: protocol.SessionUpdate,
+    ) IngestOutput {
+        return self.onSessionUpdateInner(gpa, update);
+    }
+
+    fn onSessionUpdateInner(
+        self: *AcpEngine,
+        maybe_gpa: ?std.mem.Allocator,
+        update: protocol.SessionUpdate,
+    ) IngestOutput {
+        const was_speaking = self.speech_active;
+        const prev_turn_audio = self.turn_received_audio;
         var speech_delta: []const u8 = "";
         var audio_mime: []const u8 = "";
         var audio_base64: []const u8 = "";
         var turn_finished = false;
+        var speech_flush = false;
         var wake_active = false;
 
         switch (update) {
@@ -248,10 +333,11 @@ pub const AcpEngine = struct {
                         self.turn_received_audio = true;
                         self.speech_active = true;
                     }
-                    if (content.text) |t| {
-                        speech_delta = t;
-                        if (t.len > 0) self.speech_active = true;
-                    }
+                    speech_delta = if (maybe_gpa) |gpa|
+                        self.resolveMessageDelta(gpa, content)
+                    else
+                        (content.text orelse "");
+                    if (speech_delta.len > 0) self.speech_active = true;
                     wake_active = true;
                 }
             },
@@ -259,6 +345,8 @@ pub const AcpEngine = struct {
                 self.activity = .thinking;
                 self.emotion = .think;
                 self.speech_active = false;
+                self.clearTrackedMessage();
+                speech_flush = was_speaking;
                 wake_active = !self.in_replay;
             },
             .user_message => {
@@ -266,16 +354,21 @@ pub const AcpEngine = struct {
                 self.emotion = .curious;
                 self.speech_active = false;
                 self.turn_received_audio = false;
+                self.clearTrackedMessage();
+                speech_flush = was_speaking;
                 wake_active = !self.in_replay;
             },
             .tool_call => |tc| {
                 if (tc.is_new) self.active_tools +|= 1;
                 self.applyToolUpdate(tc);
+                self.clearTrackedMessage();
+                speech_flush = was_speaking;
                 wake_active = !self.in_replay;
             },
             .working_chunk => {
                 self.activity = .working;
                 self.speech_active = false;
+                speech_flush = was_speaking;
                 wake_active = !self.in_replay;
             },
             .terminal_update => |term| {
@@ -295,11 +388,17 @@ pub const AcpEngine = struct {
                 if (st.state == .idle and !self.in_replay) {
                     turn_finished = true;
                 }
+                if ((st.state == .idle or st.state == .requires_action) and !self.in_replay) {
+                    speech_flush = was_speaking;
+                    self.clearTrackedMessage();
+                }
                 self.applyStateUpdate(st, &wake_active);
             },
             .planning => {
                 self.activity = .thinking;
                 self.emotion = .think;
+                self.clearTrackedMessage();
+                speech_flush = was_speaking;
                 wake_active = !self.in_replay;
             },
             .metadata_noop => {},
@@ -368,8 +467,9 @@ pub const AcpEngine = struct {
             .speech_delta = speech_delta,
             .audio_mime = audio_mime,
             .audio_base64 = audio_base64,
-            .turn_received_audio = self.turn_received_audio,
+            .turn_received_audio = if (turn_finished) prev_turn_audio else self.turn_received_audio,
             .turn_finished = turn_finished,
+            .speech_flush = speech_flush,
             .speech_active = self.speech_active,
             .wake_active = wake_active,
             .is_idle = self.activity == .idle,
@@ -384,10 +484,12 @@ pub const AcpEngine = struct {
         method: protocol.Method,
         params: ?std.json.Value,
     ) !IngestOutput {
+        const was_speaking = self.speech_active;
         var wake_active = false;
         switch (method) {
             .session_request_permission => {
                 self.speech_active = false;
+                self.clearTrackedMessage();
                 var auto_approved = false;
                 if (self.auto_approve_readonly) {
                     if (params) |p| {
@@ -418,24 +520,30 @@ pub const AcpEngine = struct {
                 self.activity = .alert;
                 self.emotion = .curious;
                 self.speech_active = false;
+                self.clearTrackedMessage();
                 wake_active = true;
             },
             else => {},
         }
         var out = self.snapshot();
         out.wake_active = wake_active or out.wake_active;
+        out.speech_flush = was_speaking and !self.speech_active;
         return out;
     }
 
     pub fn onClientMethod(self: *AcpEngine, method: protocol.Method) IngestOutput {
+        const was_speaking = self.speech_active;
         var wake_active = false;
         var cancelled = false;
+        var speech_flush = false;
         switch (method) {
             .session_prompt => {
                 self.activity = .thinking;
                 self.emotion = .curious;
                 self.speech_active = false;
                 self.turn_received_audio = false;
+                self.clearTrackedMessage();
+                speech_flush = was_speaking;
                 wake_active = true;
             },
             .session_cancel => {
@@ -443,11 +551,13 @@ pub const AcpEngine = struct {
                 self.emotion = .neutral;
                 self.speech_active = false;
                 self.turn_received_audio = false;
+                self.clearTrackedMessage();
                 self.active_tools = 0;
                 self.pending_permissions = 0;
                 cancelled = true;
             },
             .session_resume => {
+                self.clearTrackedMessage();
                 self.beginReplay();
                 wake_active = true;
             },
@@ -459,19 +569,23 @@ pub const AcpEngine = struct {
         var out = self.snapshot();
         out.wake_active = wake_active or out.wake_active;
         out.cancelled = cancelled;
+        out.speech_flush = speech_flush;
         return out;
     }
 
     pub fn onPromptResponse(self: *AcpEngine, resp: protocol.PromptResponse) IngestOutput {
+        const had_turn_audio = self.turn_received_audio;
         var turn_finished = false;
         if (resp.stop_reason) |sr| {
             self.activity = .idle;
             self.speech_active = false;
             self.turn_received_audio = false;
+            self.clearTrackedMessage();
             self.emotion = emotionForStopReason(sr);
             turn_finished = true;
         }
         var out = self.snapshot();
+        if (turn_finished) out.turn_received_audio = had_turn_audio;
         out.turn_finished = turn_finished;
         return out;
     }
@@ -593,13 +707,14 @@ pub const AcpInbox = struct {
         io: std.Io,
         payload: []const u8,
     ) !usize {
-        var count: usize = 0;
-        var it = std.mem.splitScalar(u8, payload, '\n');
-        while (it.next()) |raw| {
-            const trimmed = std.mem.trim(u8, raw, " \t\r");
-            if (trimmed.len == 0) continue;
-            try self.push(gpa, io, trimmed);
-            count += 1;
+        var unpacked: std.ArrayList([]u8) = .empty;
+        defer {
+            for (unpacked.items) |f| gpa.free(f);
+            unpacked.deinit(gpa);
+        }
+        const count = try protocol.unpackPayloadFramesAlloc(gpa, payload, &unpacked);
+        for (unpacked.items) |frame_str| {
+            try self.push(gpa, io, frame_str);
         }
         return count;
     }
@@ -661,8 +776,14 @@ fn readerWorkerMain(ctx: *ReaderWorkerCtx) void {
 
 fn pushInboxFromRemote(ctx: *anyopaque, gpa: std.mem.Allocator, io: std.Io, payload: []const u8) void {
     const inbox: *AcpInbox = @ptrCast(@alignCast(ctx));
-    inbox.push(gpa, io, payload) catch {};
+    _ = inbox.pushChunk(gpa, io, payload) catch {};
 }
+
+pub const SyncOutcome = enum {
+    unchanged,
+    restarted,
+    stopped,
+};
 
 pub const AcpRunner = struct {
     gpa: std.mem.Allocator,
@@ -776,10 +897,13 @@ pub const AcpRunner = struct {
         cfg: *const core.settings.AcpSettings,
         client_name: []const u8,
         client_version: []const u8,
-    ) void {
+    ) SyncOutcome {
         if (!cfg.enabled) {
-            if (self.hasActiveTransport()) self.stop();
-            return;
+            if (self.hasActiveTransport()) {
+                self.stop();
+                return .stopped;
+            }
+            return .unchanged;
         }
 
         const init_ver: u16 = switch (cfg.protocol) {
@@ -792,8 +916,11 @@ pub const AcpRunner = struct {
                 const desired_url = std.mem.trim(u8, cfg.url(), " \t\r\n");
                 const desired_auth = std.mem.trim(u8, cfg.authToken(), " \t\r\n");
                 if (desired_url.len == 0) {
-                    if (self.hasActiveTransport()) self.stop();
-                    return;
+                    if (self.hasActiveTransport()) {
+                        self.stop();
+                        return .stopped;
+                    }
+                    return .unchanged;
                 }
                 if (self.remote_client != null and
                     self.active_transport == cfg.transport and
@@ -801,8 +928,9 @@ pub const AcpRunner = struct {
                     std.mem.eql(u8, self.activeAuth(), desired_auth) and
                     self.active_protocol == cfg.protocol)
                 {
-                    return;
+                    return .unchanged;
                 }
+                const had_prev = self.hasActiveTransport();
                 self.stop();
 
                 const req_id = self.next_id;
@@ -821,7 +949,7 @@ pub const AcpRunner = struct {
                         .client_version = client_version,
                         .request_id = req_id,
                     },
-                ) catch return;
+                ) catch return if (had_prev) .stopped else .unchanged;
 
                 self.remote_client = rc;
                 self.active_transport = cfg.transport;
@@ -832,7 +960,7 @@ pub const AcpRunner = struct {
                 if (auth_len > 0) @memcpy(self.active_auth_buf[0..auth_len], desired_auth[0..auth_len]);
                 self.active_auth_len = auth_len;
                 self.active_protocol = cfg.protocol;
-                return;
+                return .restarted;
             },
             .stdio => {},
         }
@@ -841,8 +969,11 @@ pub const AcpRunner = struct {
         const desired_cwd = std.mem.trim(u8, cfg.cwd(), " \t\r\n");
 
         if (desired_cmd.len == 0) {
-            if (self.hasActiveTransport()) self.stop();
-            return;
+            if (self.hasActiveTransport()) {
+                self.stop();
+                return .stopped;
+            }
+            return .unchanged;
         }
 
         if (self.child != null and
@@ -851,19 +982,23 @@ pub const AcpRunner = struct {
             std.mem.eql(u8, self.activeCwd(), desired_cwd) and
             self.active_protocol == cfg.protocol)
         {
-            return;
+            return .unchanged;
         }
 
+        const had_prev = self.hasActiveTransport();
         self.stop();
 
-        const argv = [_][]const u8{ "/bin/sh", "-c", desired_cmd };
+        const argv: []const []const u8 = if (builtin.os.tag == .windows)
+            &.{ "cmd.exe", "/d", "/s", "/c", desired_cmd }
+        else
+            &.{ "/bin/sh", "-c", desired_cmd };
         const spawned = std.process.spawn(self.io, .{
-            .argv = &argv,
+            .argv = argv,
             .cwd = if (desired_cwd.len > 0) .{ .path = desired_cwd } else .inherit,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .inherit,
-        }) catch return;
+        }) catch return if (had_prev) .stopped else .unchanged;
 
         self.child = spawned;
         self.active_transport = .stdio;
@@ -899,6 +1034,7 @@ pub const AcpRunner = struct {
             defer self.gpa.free(init_bytes);
             self.sendNdjsonBytes(init_bytes) catch {};
         } else |_| {}
+        return .restarted;
     }
 };
 
@@ -962,6 +1098,50 @@ test "AcpEngine maps ACP v1/v2 lines, speech deltas, stop reasons, and read-only
             try std.testing.expect(out_audio.turn_received_audio);
             try std.testing.expectEqualStrings("audio/wav", out_audio.audio_mime);
             try std.testing.expectEqualStrings("UklGRg==", out_audio.audio_base64);
+
+            const finish_after_audio = try engine.ingestLine(gpa, stop_line);
+            try std.testing.expect(finish_after_audio.turn_finished);
+            try std.testing.expect(finish_after_audio.turn_received_audio);
+        }
+    }.property, .{});
+}
+
+test "AcpEngine deduplicates ACP v2 agent_message upserts after chunks, computes progressive upsert deltas, and marks speech_flush" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            var engine: AcpEngine = .{};
+            defer engine.deinit(gpa);
+
+            if (smith.value(bool)) {
+                const c1 = try engine.ingestLine(gpa,
+                    \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello "}}}}
+                );
+                try std.testing.expectEqualStrings("Hello ", c1.speech_delta);
+                const c2 = try engine.ingestLine(gpa,
+                    \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"world!"}}}}
+                );
+                try std.testing.expectEqualStrings("world!", c2.speech_delta);
+                const final_upsert = try engine.ingestLine(gpa,
+                    \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"Hello world!"}]}}}
+                );
+                try std.testing.expectEqualStrings("", final_upsert.speech_delta);
+            } else {
+                const up1 = try engine.ingestLine(gpa,
+                    \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"Checking"}]}}}
+                );
+                try std.testing.expectEqualStrings("Checking", up1.speech_delta);
+                const up2 = try engine.ingestLine(gpa,
+                    \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message","messageId":"m1","content":[{"type":"text","text":"Checking files"}]}}}
+                );
+                try std.testing.expectEqualStrings(" files", up2.speech_delta);
+            }
+
+            const tool_out = try engine.ingestLine(gpa,
+                \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"read","status":"in_progress"}}}
+            );
+            try std.testing.expect(tool_out.speech_flush);
+            try std.testing.expect(!tool_out.speech_active);
         }
     }.property, .{});
 }
@@ -1071,7 +1251,8 @@ test "AcpRunner stdio reader streams short JSON-RPC frames immediately without w
                 .protocol = .auto,
             };
             cfg.setCommand("read line; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}'; exec cat");
-            runner.syncSettings(&cfg, "puppet", "0.1.0");
+            try std.testing.expectEqual(SyncOutcome.restarted, runner.syncSettings(&cfg, "puppet", "0.1.0"));
+            try std.testing.expectEqual(SyncOutcome.unchanged, runner.syncSettings(&cfg, "puppet", "0.1.0"));
 
             var drained: std.ArrayList([]u8) = .empty;
             defer {

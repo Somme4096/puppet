@@ -740,6 +740,8 @@ pub const AppSettings = struct {
 
         self.acp.command_len = @min(self.acp.command_len, path_capacity);
         self.acp.cwd_len = @min(self.acp.cwd_len, path_capacity);
+        self.acp.url_len = @min(self.acp.url_len, path_capacity);
+        self.acp.auth_token_len = @min(self.acp.auth_token_len, path_capacity);
 
         self.tts.url_len = @min(self.tts.url_len, path_capacity);
         self.tts.api_key_len = @min(self.tts.api_key_len, path_capacity);
@@ -1678,6 +1680,8 @@ test "settings sanitize is idempotent and enforces safe bounds" {
             s.window.opacity = @as(f32, @floatFromInt(smith.valueRangeAtMost(i16, -1000, 3000))) / 1000.0;
             s.performance.active_fps = smith.valueRangeAtMost(u16, 1, 500);
             s.performance.idle_fps = smith.valueRangeAtMost(u16, 0, 500);
+            s.acp.url_len = path_capacity + 99;
+            s.acp.auth_token_len = path_capacity + 42;
             s.web.setHost("");
 
             s.sanitize();
@@ -1685,6 +1689,8 @@ test "settings sanitize is idempotent and enforces safe bounds" {
             s.sanitize();
 
             try std.testing.expectEqual(once.model.scale, s.model.scale);
+            try std.testing.expect(s.acp.url_len <= path_capacity);
+            try std.testing.expect(s.acp.auth_token_len <= path_capacity);
             try std.testing.expect(s.model.scale >= 0.25 and s.model.scale <= 4.0);
             try std.testing.expect(s.window.width >= 160 and s.window.width <= 3840);
             try std.testing.expect(s.window.height >= 160 and s.window.height <= 2160);

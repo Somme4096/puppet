@@ -64,6 +64,13 @@ fn nonEmptyOr(val: []const u8, fallback: []const u8) []const u8 {
     return if (trimmed.len > 0) trimmed else fallback;
 }
 
+fn isBareOriginUrl(base: []const u8) bool {
+    const scheme_idx = std.mem.indexOf(u8, base, "://") orelse return false;
+    const after_scheme = base[scheme_idx + 3 ..];
+    if (after_scheme.len == 0) return false;
+    return std.mem.indexOfAny(u8, after_scheme, "/?#") == null;
+}
+
 pub fn resolveEndpointUrlAlloc(
     gpa: std.mem.Allocator,
     cfg: *const core.settings.TtsSettings,
@@ -75,6 +82,8 @@ pub fn resolveEndpointUrlAlloc(
     return switch (cfg.protocol) {
         .openai => if (std.mem.endsWith(u8, base, "/audio/speech"))
             gpa.dupe(u8, base)
+        else if (isBareOriginUrl(base))
+            std.fmt.allocPrint(gpa, "{s}/v1/audio/speech", .{base})
         else
             std.fmt.allocPrint(gpa, "{s}/audio/speech", .{base}),
         .elevenlabs => blk: {
@@ -90,7 +99,23 @@ pub fn resolveEndpointUrlAlloc(
             }
             break :blk std.fmt.allocPrint(gpa, "{s}/v1/text-to-speech/{s}?output_format=pcm_24000", .{ base, enc_voice });
         },
-        .azure, .google, .voicevox, .fish_audio, .cartesia => gpa.dupe(u8, base),
+        .azure => if (isBareOriginUrl(base))
+            std.fmt.allocPrint(gpa, "{s}/cognitiveservices/v1", .{base})
+        else
+            gpa.dupe(u8, base),
+        .google => if (isBareOriginUrl(base))
+            std.fmt.allocPrint(gpa, "{s}/v1/text:synthesize", .{base})
+        else
+            gpa.dupe(u8, base),
+        .fish_audio => if (isBareOriginUrl(base))
+            std.fmt.allocPrint(gpa, "{s}/v1/tts", .{base})
+        else
+            gpa.dupe(u8, base),
+        .cartesia => if (isBareOriginUrl(base))
+            std.fmt.allocPrint(gpa, "{s}/tts/bytes", .{base})
+        else
+            gpa.dupe(u8, base),
+        .voicevox => gpa.dupe(u8, base),
     };
 }
 
@@ -245,6 +270,8 @@ pub fn buildGoogleBodyAlloc(
     try jw.beginObject();
     try jw.objectField("audioEncoding");
     try jw.write("LINEAR16");
+    try jw.objectField("sampleRateHertz");
+    try jw.write(@as(u32, 24000));
     try jw.objectField("speakingRate");
     try jw.write(core.avatar.clampRange(cfg.speed, 0.25, 4.0));
     try jw.endObject();
@@ -672,6 +699,7 @@ pub const SpeechChunker = struct {
     buf: std.ArrayList(u8) = .empty,
     in_code_fence: bool = false,
     backtick_run: u8 = 0,
+    pending_dot_split: bool = false,
     max_chunk_bytes: usize = 240,
     segmentation_enabled: bool = true,
     keywords_buf: [core.settings.max_segmentation_keywords][core.settings.segmentation_keyword_capacity]u8 = core.settings.defaultSegmentationKeywordsBuf(),
@@ -683,6 +711,7 @@ pub const SpeechChunker = struct {
         self.keywords_buf = cfg.segmentation.keywords_buf;
         self.keywords_lens = cfg.segmentation.keywords_lens;
         self.keywords_count = cfg.segmentation.keywordCount();
+        if (!self.segmentation_enabled) self.pending_dot_split = false;
     }
 
     pub fn setKeywords(self: *SpeechChunker, items: []const []const u8) void {
@@ -691,6 +720,7 @@ pub const SpeechChunker = struct {
         self.keywords_buf = tmp.keywords_buf;
         self.keywords_lens = tmp.keywords_lens;
         self.keywords_count = tmp.keywordCount();
+        self.pending_dot_split = false;
     }
 
     fn keywordCount(self: *const SpeechChunker) usize {
@@ -710,6 +740,7 @@ pub const SpeechChunker = struct {
         self.buf.clearRetainingCapacity();
         self.in_code_fence = false;
         self.backtick_run = 0;
+        self.pending_dot_split = false;
     }
 
     pub fn pushDelta(
@@ -733,9 +764,23 @@ pub const SpeechChunker = struct {
             if (b == '*' or b == '_' or b == '#') continue;
             if (b == '\r') continue;
 
+            if (self.pending_dot_split) {
+                if (std.ascii.isAlphanumeric(b) or b == '.') {
+                    self.pending_dot_split = false;
+                } else if (b == '"' or b == '\'' or b == ')' or b == ']') {
+                    try self.buf.append(gpa, b);
+                    continue;
+                } else {
+                    self.pending_dot_split = false;
+                    try self.emitBuffered(gpa, out_sentences);
+                }
+            }
+
             try self.buf.append(gpa, b);
-            if (self.shouldSplitNow()) {
-                try self.emitBuffered(gpa, out_sentences);
+            switch (self.classifySplit()) {
+                .none => {},
+                .defer_dot => self.pending_dot_split = true,
+                .split_now => try self.emitBuffered(gpa, out_sentences),
             }
         }
     }
@@ -748,26 +793,46 @@ pub const SpeechChunker = struct {
         try self.emitBuffered(gpa, out_sentences);
         self.in_code_fence = false;
         self.backtick_run = 0;
+        self.pending_dot_split = false;
     }
 
-    fn shouldSplitNow(self: *const SpeechChunker) bool {
-        if (!self.segmentation_enabled) return false;
-        const items = self.buf.items;
-        if (items.len == 0) return false;
-        if (!endsWithCompleteUtf8(items)) return false;
+    const SplitDecision = enum {
+        none,
+        defer_dot,
+        split_now,
+    };
 
+    fn classifySplit(self: *const SpeechChunker) SplitDecision {
+        if (!self.segmentation_enabled) return .none;
+        const items = self.buf.items;
+        if (items.len == 0) return .none;
+        if (!endsWithCompleteUtf8(items)) return .none;
+
+        var matched_dot = false;
         const kw_count = self.keywordCount();
         for (0..kw_count) |idx| {
             const kw = self.keywordAt(idx);
-            if (kw.len > 0 and std.mem.endsWith(u8, items, kw)) {
-                return true;
+            if (kw.len == 0) continue;
+            if (std.mem.endsWith(u8, items, kw)) {
+                if (std.mem.eql(u8, kw, ".")) {
+                    matched_dot = true;
+                } else {
+                    return .split_now;
+                }
             }
         }
 
-        if (items.len >= self.max_chunk_bytes) {
-            return items[items.len - 1] == ' ' or items.len >= self.max_chunk_bytes + 48;
+        if (matched_dot) {
+            if (items.len >= self.max_chunk_bytes + 48) return .split_now;
+            return .defer_dot;
         }
-        return false;
+
+        if (items.len >= self.max_chunk_bytes) {
+            if (items[items.len - 1] == ' ' or items.len >= self.max_chunk_bytes + 48) {
+                return .split_now;
+            }
+        }
+        return .none;
     }
 
     fn emitBuffered(
@@ -775,6 +840,7 @@ pub const SpeechChunker = struct {
         gpa: std.mem.Allocator,
         out_sentences: *std.ArrayList([]u8),
     ) !void {
+        self.pending_dot_split = false;
         const trimmed = std.mem.trim(u8, self.buf.items, " \t\r\n");
         if (hasSpeakableContent(trimmed)) {
             const copy = try gpa.dupe(u8, trimmed);
@@ -1277,6 +1343,24 @@ test "SpeechChunker splits sentences, skips fenced code blocks, and handles arbi
             try std.testing.expectEqual(@as(usize, 2), out.items.len);
             try std.testing.expectEqualStrings("One. Two!", out.items[0]);
             try std.testing.expectEqualStrings("Three? Four", out.items[1]);
+
+            // Default dot keyword keeps decimals, versions, IPv4 addresses, filenames, and ellipses intact.
+            for (out.items) |s| gpa.free(s);
+            out.clearRetainingCapacity();
+            var default_cfg: core.settings.TtsSettings = .{};
+            chunker.applyTtsSettings(&default_cfg);
+            const technical = "Puppet v0.20.53 reads config.toml at 127.0.0.1 for 3.14s... Ready!";
+            var tpos: usize = 0;
+            while (tpos < technical.len) {
+                const tstep: usize = smith.valueRangeAtMost(u8, 1, 6);
+                const tend = @min(technical.len, tpos + tstep);
+                try chunker.pushDelta(gpa, technical[tpos..tend], &out);
+                tpos = tend;
+            }
+            try chunker.flush(gpa, &out);
+            try std.testing.expectEqual(@as(usize, 2), out.items.len);
+            try std.testing.expectEqualStrings("Puppet v0.20.53 reads config.toml at 127.0.0.1 for 3.14s...", out.items[0]);
+            try std.testing.expectEqualStrings("Ready!", out.items[1]);
         }
     }.property, .{});
 }
@@ -1301,13 +1385,7 @@ test "TTS protocol builders and live HTTP synthesis work across all supported pr
             cfg.setVoice(if (proto == .cartesia) "voice-123" else defaultVoice(proto));
             cfg.setLanguage("en-US");
 
-            const base_url = switch (proto) {
-                .google => try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/text:synthesize", .{srv.port}),
-                .azure => try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/cognitiveservices/v1", .{srv.port}),
-                .fish_audio => try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/tts", .{srv.port}),
-                .cartesia => try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/tts/bytes", .{srv.port}),
-                else => try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{srv.port}),
-            };
+            const base_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{srv.port});
             defer gpa.free(base_url);
             cfg.setUrl(base_url);
 

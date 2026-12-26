@@ -16,7 +16,8 @@ This application is essentially a zig port of [Project Airi](https://github.com/
 - Lower memory footprint (~135MB running at 2k window size) compared to Project AIRI.
 - `Live2D` and `VRM` avatar rendering with spring physics, auto-blinking, eye tracking, idle breathing, and lip-sync.
 - Headpat support ❤️
-- `ACP` v1 and v2 session integration for avatar expressions, speech cadence, body motion.
+- `ACP` v1 and v2 session integration over `stdio`, Streamable `HTTP` + `SSE`, and `WebSocket` for avatar expressions, speech cadence, audio playback, and body motion.
+- `TTS` synthesis (`openai`, `elevenlabs`, `azure`, `google`, `voicevox`, `fish_audio`, `cartesia`) with configurable text segmentation and audio-driven formant lip-sync.
 - `WebUI` for hot-reloaded `Live2D` and `VRM` avatar uploads and `~/.config/puppet/config.toml` file.
 
 ## Installation
@@ -67,7 +68,8 @@ Model requested: Live2D ((built-in default Hiyori))
 Model status: outcome=loaded_default_hiyori, textures=2, drawables=129, physics=true, idle_motions=3, expressions=0
 Using Live2D model at /var/home/somme/.local/share/puppet/live2d/Hiyori/Hiyori.model3.json
 Pacer: active=60fps, idle=20fps, idle_timeout=3.0s, pause_occluded=true
-ACP: enabled=true, protocol=auto, running=false, command=(none)
+ACP: enabled=true, transport=stdio, protocol=auto, running=false, command=(none)
+TTS: enabled=false, protocol=openai, voice=alloy, url=https://api.openai.com/v1
 WebUI launched at http://127.0.0.1:4173
 ```
 

@@ -113,14 +113,29 @@ pub fn parseWav(bytes: []const u8) WavError!WavInfo {
     var offset: usize = 12;
     while (offset + 8 <= bytes.len) {
         const chunk_id = bytes[offset..][0..4];
-        const chunk_size: usize = @intCast(std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little));
+        const raw_chunk_size = std.mem.readInt(u32, bytes[offset + 4 ..][0..4], .little);
+        const chunk_size: usize = @intCast(raw_chunk_size);
         const payload_start = offset + 8;
+        const is_streaming_data = has_fmt and
+            std.mem.eql(u8, chunk_id, "data") and
+            (raw_chunk_size == 0xFFFF_FFFF or raw_chunk_size == 0x7FFF_FFFF or raw_chunk_size == 0x7FFF_F000);
+        if (is_streaming_data) {
+            data_slice = bytes[payload_start..];
+            has_data = true;
+            break;
+        }
         if (chunk_size > bytes.len - payload_start) return error.TruncatedChunk;
         const payload = bytes[payload_start .. payload_start + chunk_size];
 
         if (std.mem.eql(u8, chunk_id, "fmt ")) {
             if (payload.len < 16) return error.InvalidFmtChunk;
             audio_format = std.mem.readInt(u16, payload[0..2], .little);
+            if (audio_format == 0xFFFE and payload.len >= 40) {
+                const sub_fmt = std.mem.readInt(u16, payload[24..26], .little);
+                if (sub_fmt == 1 or sub_fmt == 3) {
+                    audio_format = sub_fmt;
+                }
+            }
             channels = std.mem.readInt(u16, payload[2..4], .little);
             sample_rate = std.mem.readInt(u32, payload[4..8], .little);
             byte_rate = std.mem.readInt(u32, payload[8..12], .little);
@@ -477,10 +492,13 @@ pub fn decodeBase64AudioAlloc(
     var effective_mime = mime_type;
     if (std.mem.startsWith(u8, payload, "data:")) {
         if (std.mem.indexOfScalar(u8, payload, ',')) |comma| {
-            const meta = payload[5..comma];
-            const semi = std.mem.indexOfScalar(u8, meta, ';') orelse meta.len;
-            if (effective_mime.len == 0 and semi > 0) {
-                effective_mime = meta[0..semi];
+            const meta = std.mem.trim(u8, payload[5..comma], " \t\r\n");
+            const stripped_meta = if (endsWithIgnoreCaseAscii(meta, ";base64"))
+                std.mem.trim(u8, meta[0 .. meta.len - ";base64".len], " \t\r\n")
+            else
+                meta;
+            if (stripped_meta.len > 0 and (effective_mime.len == 0 or std.ascii.eqlIgnoreCase(effective_mime, "audio/wav"))) {
+                effective_mime = stripped_meta;
             }
             payload = payload[comma + 1 ..];
         }
@@ -488,13 +506,23 @@ pub fn decodeBase64AudioAlloc(
 
     var clean: std.ArrayList(u8) = .empty;
     defer clean.deinit(gpa);
-    try clean.ensureTotalCapacity(gpa, payload.len);
+    try clean.ensureTotalCapacity(gpa, payload.len + 4);
     for (payload) |ch| {
         if (!std.ascii.isWhitespace(ch)) {
-            clean.appendAssumeCapacity(ch);
+            const norm: u8 = switch (ch) {
+                '-' => '+',
+                '_' => '/',
+                else => ch,
+            };
+            clean.appendAssumeCapacity(norm);
         }
     }
     if (clean.items.len == 0) return error.InvalidHeader;
+    if ((clean.items.len % 4) != 1) {
+        while ((clean.items.len % 4) != 0) {
+            clean.appendAssumeCapacity('=');
+        }
+    }
 
     const decoder = std.base64.standard.Decoder;
     const decoded_len = try decoder.calcSizeForSlice(clean.items);
@@ -502,6 +530,11 @@ pub fn decodeBase64AudioAlloc(
     defer gpa.free(decoded_bytes);
     try decoder.decode(decoded_bytes, clean.items);
     return decodeAudioBytesAlloc(gpa, io, decoded_bytes, effective_mime);
+}
+
+fn endsWithIgnoreCaseAscii(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
 }
 
 pub fn frameRms(samples: []const f32) f32 {
@@ -703,6 +736,38 @@ test "parseWav safely accepts padded chunks and rejects malformed or truncated b
             defer mono.deinit(gpa);
             try std.testing.expectEqual(@as(u32, 16000), mono.sample_rate);
             try std.testing.expectEqual(@as(usize, samples.len), mono.samples.len);
+
+            const streaming_wav = try gpa.dupe(u8, canonical);
+            defer gpa.free(streaming_wav);
+            std.mem.writeInt(u32, streaming_wav[4..8], 0xFFFF_FFFF, .little);
+            std.mem.writeInt(u32, streaming_wav[40..44], 0xFFFF_FFFF, .little);
+            var streamed_mono = try decodeWavMonoAlloc(gpa, streaming_wav);
+            defer streamed_mono.deinit(gpa);
+            try std.testing.expectEqual(@as(u32, 16000), streamed_mono.sample_rate);
+            try std.testing.expectEqual(@as(usize, samples.len), streamed_mono.samples.len);
+
+            var extensible_wav: [68 + samples.len * 2]u8 = undefined;
+            @memcpy(extensible_wav[0..4], "RIFF");
+            std.mem.writeInt(u32, extensible_wav[4..8], @intCast(extensible_wav.len - 8), .little);
+            @memcpy(extensible_wav[8..12], "WAVE");
+            @memcpy(extensible_wav[12..16], "fmt ");
+            std.mem.writeInt(u32, extensible_wav[16..20], 40, .little);
+            @memset(extensible_wav[20..60], 0);
+            std.mem.writeInt(u16, extensible_wav[20..22], 0xFFFE, .little);
+            std.mem.writeInt(u16, extensible_wav[22..24], 1, .little);
+            std.mem.writeInt(u32, extensible_wav[24..28], 16000, .little);
+            std.mem.writeInt(u32, extensible_wav[28..32], 32000, .little);
+            std.mem.writeInt(u16, extensible_wav[32..34], 2, .little);
+            std.mem.writeInt(u16, extensible_wav[34..36], 16, .little);
+            std.mem.writeInt(u16, extensible_wav[36..38], 22, .little);
+            std.mem.writeInt(u16, extensible_wav[38..40], 16, .little);
+            std.mem.writeInt(u16, extensible_wav[44..46], 1, .little);
+            @memcpy(extensible_wav[60..64], "data");
+            std.mem.writeInt(u32, extensible_wav[64..68], samples.len * 2, .little);
+            @memcpy(extensible_wav[68..], canonical[44..]);
+            var ext_mono = try decodeWavMonoAlloc(gpa, &extensible_wav);
+            defer ext_mono.deinit(gpa);
+            try std.testing.expectEqual(@as(usize, samples.len), ext_mono.samples.len);
         }
     }.property, .{});
 }
@@ -798,6 +863,17 @@ test "decodeBase64AudioAlloc and raw PCM mime decoding preserve samples cleanly"
             var pcm_dec = try decodeAudioBytesAlloc(gpa, null, raw_pcm, "audio/pcm;rate=16000;channels=1");
             defer pcm_dec.deinit(gpa);
             try std.testing.expectEqual(@as(u32, 16000), pcm_dec.sample_rate);
+
+            const urlsafe_len = std.base64.url_safe_no_pad.Encoder.calcSize(raw_pcm.len);
+            const urlsafe_b64 = try gpa.alloc(u8, urlsafe_len);
+            defer gpa.free(urlsafe_b64);
+            _ = std.base64.url_safe_no_pad.Encoder.encode(urlsafe_b64, raw_pcm);
+            const pcm_data_uri = try std.fmt.allocPrint(gpa, "data:audio/pcm;rate=16000;base64,{s}", .{urlsafe_b64});
+            defer gpa.free(pcm_data_uri);
+            var uri_pcm_dec = try decodeBase64AudioAlloc(gpa, null, pcm_data_uri, "audio/wav");
+            defer uri_pcm_dec.deinit(gpa);
+            try std.testing.expectEqual(@as(u32, 16000), uri_pcm_dec.sample_rate);
+            try std.testing.expectEqual(len, uri_pcm_dec.samples.len);
             try std.testing.expectEqual(len, pcm_dec.samples.len);
         }
     }.property, .{});

@@ -6,6 +6,13 @@ const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const max_remote_message_bytes: usize = 8 * 1024 * 1024;
 const reconnect_delay_ms: u64 = 1000;
 const reconnect_poll_ms: u64 = 50;
+const default_connection_header = "Acp-Connection-Id";
+
+fn isSessionConnectionHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "acp-connection-id") or
+        std.ascii.eqlIgnoreCase(name, "acp-session-id") or
+        std.ascii.eqlIgnoreCase(name, "mcp-session-id");
+}
 
 pub const SseEvent = struct {
     event: []u8,
@@ -453,13 +460,24 @@ pub const RemoteClient = struct {
     init_payload: []u8,
     stop_requested: std.atomic.Value(bool) = .init(false),
     connected: std.atomic.Value(bool) = .init(false),
+    http_initialized: std.atomic.Value(bool) = .init(false),
+    http_passive_sse: std.atomic.Value(bool) = .init(false),
+    http_get_unsupported: std.atomic.Value(bool) = .init(false),
     state_mutex: std.Io.Mutex = .init,
     write_mutex: std.Io.Mutex = .init,
-    active_stream: ?std.Io.net.Stream = null,
+    active_streams: [2]?std.Io.net.Stream = @splat(null),
     active_conn: ?*std.http.Client.Connection = null,
+    connection_header_buf: [32]u8 = initDefaultConnectionHeader(),
+    connection_header_len: usize = default_connection_header.len,
     connection_id: std.ArrayList(u8) = .empty,
     last_event_id: std.ArrayList(u8) = .empty,
     worker_thread: ?std.Thread = null,
+
+    fn initDefaultConnectionHeader() [32]u8 {
+        var buf: [32]u8 = @splat(0);
+        @memcpy(buf[0..default_connection_header.len], default_connection_header);
+        return buf;
+    }
 
     pub fn start(
         gpa: std.mem.Allocator,
@@ -547,29 +565,61 @@ pub const RemoteClient = struct {
         self.gpa.destroy(self);
     }
 
-    fn setActiveStream(self: *RemoteClient, stream: ?std.Io.net.Stream, conn: ?*std.http.Client.Connection) void {
+    fn setActiveStreamSlot(self: *RemoteClient, slot: usize, stream: ?std.Io.net.Stream, conn: ?*std.http.Client.Connection) void {
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
-        self.active_stream = stream;
-        self.active_conn = conn;
+        if (slot < self.active_streams.len) {
+            self.active_streams[slot] = stream;
+        }
+        if (slot == 0) {
+            self.active_conn = conn;
+        }
     }
 
     fn shutdownActiveStream(self: *RemoteClient) void {
         self.state_mutex.lockUncancelable(self.io);
-        const stream = self.active_stream;
+        const streams = self.active_streams;
         self.state_mutex.unlock(self.io);
-        if (stream) |s| {
-            s.shutdown(self.io, .both) catch {};
+        for (streams) |maybe_stream| {
+            if (maybe_stream) |s| {
+                s.shutdown(self.io, .both) catch {};
+            }
         }
     }
 
-    fn setConnectionId(self: *RemoteClient, value: []const u8) void {
+    fn setConnectionHeaderAndId(self: *RemoteClient, header_name: []const u8, value: []const u8) void {
         const trimmed = std.mem.trim(u8, value, " \t\r\n");
         if (trimmed.len == 0) return;
+        const clean_name = std.mem.trim(u8, header_name, " \t\r\n");
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        if (clean_name.len > 0 and clean_name.len <= self.connection_header_buf.len) {
+            @memcpy(self.connection_header_buf[0..clean_name.len], clean_name);
+            self.connection_header_len = clean_name.len;
+        }
+        self.connection_id.clearRetainingCapacity();
+        self.connection_id.appendSlice(self.gpa, trimmed) catch {};
+    }
+
+    fn connectionHeaderAlloc(self: *RemoteClient, gpa: std.mem.Allocator) !?struct { name: []u8, value: []u8 } {
+        self.state_mutex.lockUncancelable(self.io);
+        defer self.state_mutex.unlock(self.io);
+        if (self.connection_id.items.len == 0) return null;
+        const name_len = @min(self.connection_header_len, self.connection_header_buf.len);
+        const name_slice = if (name_len > 0) self.connection_header_buf[0..name_len] else default_connection_header;
+        const name_copy = try gpa.dupe(u8, name_slice);
+        errdefer gpa.free(name_copy);
+        const val_copy = try gpa.dupe(u8, self.connection_id.items);
+        return .{ .name = name_copy, .value = val_copy };
+    }
+
+    fn clearHttpSession(self: *RemoteClient) void {
+        self.http_initialized.store(false, .release);
+        self.http_get_unsupported.store(false, .release);
         self.state_mutex.lockUncancelable(self.io);
         defer self.state_mutex.unlock(self.io);
         self.connection_id.clearRetainingCapacity();
-        self.connection_id.appendSlice(self.gpa, trimmed) catch {};
+        self.last_event_id.clearRetainingCapacity();
     }
 
     fn setLastEventId(self: *RemoteClient, value: []const u8) void {
@@ -593,7 +643,7 @@ pub const RemoteClient = struct {
                 .http => self.runHttpOnce() catch {},
             }
             self.connected.store(false, .release);
-            self.setActiveStream(null, null);
+            self.setActiveStreamSlot(0, null, null);
             if (self.stop_requested.load(.acquire)) break;
             sleepInterruptible(self.io, &self.stop_requested, reconnect_delay_ms);
         }
@@ -650,7 +700,7 @@ pub const RemoteClient = struct {
             self.write_mutex.lockUncancelable(self.io);
             self.state_mutex.lockUncancelable(self.io);
             self.active_conn = null;
-            self.active_stream = null;
+            self.active_streams[0] = null;
             self.state_mutex.unlock(self.io);
             self.write_mutex.unlock(self.io);
             if (req.connection) |c| c.closing = true;
@@ -658,7 +708,7 @@ pub const RemoteClient = struct {
         }
 
         const conn = req.connection orelse return error.MissingConnection;
-        self.setActiveStream(conn.stream_reader.stream, null);
+        self.setActiveStreamSlot(0, conn.stream_reader.stream, null);
 
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
@@ -713,7 +763,12 @@ pub const RemoteClient = struct {
                     const trimmed = trimFramePayload(txt);
                     if (trimmed.len > 0) self.sink.push(self.gpa, self.io, trimmed);
                 },
-                .binary => {},
+                .binary => |bin| {
+                    if (std.unicode.utf8ValidateSlice(bin)) {
+                        const trimmed = trimFramePayload(bin);
+                        if (trimmed.len > 0) self.sink.push(self.gpa, self.io, trimmed);
+                    }
+                },
                 .ping => |ping_data| self.sendWsControl(.pong, ping_data),
                 .pong => {},
                 .close => {
@@ -725,28 +780,45 @@ pub const RemoteClient = struct {
     }
 
     fn runHttpOnce(self: *RemoteClient) !void {
-        const init_trimmed = trimFramePayload(self.init_payload);
-        const init_status = try self.postJsonAndIngest(init_trimmed, true);
-        if (@backingInt(init_status) >= 400 and
-            init_status != .method_not_allowed and
-            init_status != .not_implemented)
-        {
-            return error.HttpStatusError;
+        if (!self.http_initialized.load(.acquire) and !self.http_passive_sse.load(.acquire)) {
+            const init_trimmed = trimFramePayload(self.init_payload);
+            const init_status = try self.postJsonAndIngest(init_trimmed, 0);
+            if (init_status == .method_not_allowed or init_status == .not_implemented) {
+                self.http_passive_sse.store(true, .release);
+            } else if (@backingInt(init_status) >= 400) {
+                if (init_status == .not_found or init_status == .gone) {
+                    self.clearHttpSession();
+                }
+                return error.HttpStatusError;
+            } else {
+                self.http_initialized.store(true, .release);
+                self.connected.store(true, .release);
+            }
         }
         if (self.stop_requested.load(.acquire)) return;
 
-        if (@backingInt(init_status) < 400) {
+        if (self.http_get_unsupported.load(.acquire)) {
             self.connected.store(true, .release);
+            while (!self.stop_requested.load(.acquire) and self.http_initialized.load(.acquire)) {
+                sleepInterruptible(self.io, &self.stop_requested, 200);
+            }
+            return;
         }
+
         try self.openSseStream();
     }
 
     fn sendHttpPost(self: *RemoteClient, payload: []const u8) !void {
-        const status = try self.postJsonAndIngest(payload, false);
+        if (self.http_passive_sse.load(.acquire)) return error.PassiveStreamOnly;
+        const status = try self.postJsonAndIngest(payload, 1);
+        if (status == .not_found or status == .gone) {
+            self.clearHttpSession();
+            self.shutdownActiveStream();
+        }
         if (@backingInt(status) >= 400) return error.HttpStatusError;
     }
 
-    fn postJsonAndIngest(self: *RemoteClient, payload: []const u8, track_stream: bool) !std.http.Status {
+    fn postJsonAndIngest(self: *RemoteClient, payload: []const u8, stream_slot: usize) !std.http.Status {
         const uri = try std.Uri.parse(self.url);
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
@@ -754,15 +826,18 @@ pub const RemoteClient = struct {
         const auth_header = try makeAuthHeaderAlloc(self.gpa, self.auth_token);
         defer if (auth_header) |h| self.gpa.free(h);
 
-        const conn_id = try self.connectionIdAlloc(self.gpa);
-        defer if (conn_id) |id| self.gpa.free(id);
+        const conn_hdr = try self.connectionHeaderAlloc(self.gpa);
+        defer if (conn_hdr) |ch| {
+            self.gpa.free(ch.name);
+            self.gpa.free(ch.value);
+        };
 
         var headers_buf: [2]std.http.Header = undefined;
         var h_len: usize = 0;
         headers_buf[h_len] = .{ .name = "Accept", .value = "application/json, text/event-stream" };
         h_len += 1;
-        if (conn_id) |id| {
-            headers_buf[h_len] = .{ .name = "Acp-Connection-Id", .value = id };
+        if (conn_hdr) |ch| {
+            headers_buf[h_len] = .{ .name = ch.name, .value = ch.value };
             h_len += 1;
         }
 
@@ -776,13 +851,11 @@ pub const RemoteClient = struct {
             .extra_headers = headers_buf[0..h_len],
         });
         defer {
-            if (track_stream) self.setActiveStream(null, null);
+            self.setActiveStreamSlot(stream_slot, null, null);
             req.deinit();
         }
 
-        if (track_stream) {
-            if (req.connection) |c| self.setActiveStream(c.stream_reader.stream, null);
-        }
+        if (req.connection) |c| self.setActiveStreamSlot(stream_slot, c.stream_reader.stream, null);
 
         req.transfer_encoding = .{ .content_length = payload.len };
         var bw = try req.sendBodyUnflushed(&.{});
@@ -796,14 +869,14 @@ pub const RemoteClient = struct {
 
         var it = response.head.iterateHeaders();
         while (it.next()) |h| {
-            if (std.ascii.eqlIgnoreCase(h.name, "acp-connection-id")) {
-                self.setConnectionId(h.value);
+            if (isSessionConnectionHeader(h.name)) {
+                self.setConnectionHeaderAndId(h.name, h.value);
             }
         }
 
         if (status == .accepted or status == .no_content) return status;
 
-        if (track_stream and @backingInt(status) < 400) {
+        if (stream_slot == 0 and @backingInt(status) < 400) {
             self.connected.store(true, .release);
         }
 
@@ -833,8 +906,11 @@ pub const RemoteClient = struct {
         const auth_header = try makeAuthHeaderAlloc(self.gpa, self.auth_token);
         defer if (auth_header) |h| self.gpa.free(h);
 
-        const conn_id = try self.connectionIdAlloc(self.gpa);
-        defer if (conn_id) |id| self.gpa.free(id);
+        const conn_hdr = try self.connectionHeaderAlloc(self.gpa);
+        defer if (conn_hdr) |ch| {
+            self.gpa.free(ch.name);
+            self.gpa.free(ch.value);
+        };
 
         const last_id = try self.lastEventIdAlloc(self.gpa);
         defer if (last_id) |id| self.gpa.free(id);
@@ -845,8 +921,8 @@ pub const RemoteClient = struct {
         h_len += 1;
         headers_buf[h_len] = .{ .name = "Cache-Control", .value = "no-cache" };
         h_len += 1;
-        if (conn_id) |id| {
-            headers_buf[h_len] = .{ .name = "Acp-Connection-Id", .value = id };
+        if (conn_hdr) |ch| {
+            headers_buf[h_len] = .{ .name = ch.name, .value = ch.value };
             h_len += 1;
         }
         if (last_id) |id| {
@@ -863,14 +939,35 @@ pub const RemoteClient = struct {
             .extra_headers = headers_buf[0..h_len],
         });
         defer {
-            self.setActiveStream(null, null);
+            self.setActiveStreamSlot(0, null, null);
             req.deinit();
         }
 
-        if (req.connection) |c| self.setActiveStream(c.stream_reader.stream, null);
+        if (req.connection) |c| self.setActiveStreamSlot(0, c.stream_reader.stream, null);
 
         try req.sendBodiless();
         var response = try req.receiveHead(&.{});
+
+        var it = response.head.iterateHeaders();
+        while (it.next()) |h| {
+            if (isSessionConnectionHeader(h.name)) {
+                self.setConnectionHeaderAndId(h.name, h.value);
+            }
+        }
+
+        if ((response.head.status == .method_not_allowed or response.head.status == .not_implemented) and
+            self.http_initialized.load(.acquire))
+        {
+            self.http_get_unsupported.store(true, .release);
+            self.connected.store(true, .release);
+            return;
+        }
+        if ((response.head.status == .not_found or response.head.status == .gone) and
+            !self.http_passive_sse.load(.acquire))
+        {
+            self.clearHttpSession();
+            return error.HttpStatusError;
+        }
         if (response.head.status != .ok) return error.HttpStatusError;
         if (!isEventStreamContentType(response.head.content_type)) return error.InvalidContentType;
 
@@ -921,8 +1018,11 @@ pub const RemoteClient = struct {
     }
 
     fn sendHttpDeleteBestEffort(self: *RemoteClient) void {
-        const conn_id = (self.connectionIdAlloc(self.gpa) catch null) orelse return;
-        defer self.gpa.free(conn_id);
+        const conn_hdr = (self.connectionHeaderAlloc(self.gpa) catch null) orelse return;
+        defer {
+            self.gpa.free(conn_hdr.name);
+            self.gpa.free(conn_hdr.value);
+        }
 
         const uri = std.Uri.parse(self.url) catch return;
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
@@ -932,7 +1032,7 @@ pub const RemoteClient = struct {
         defer if (auth_header) |h| self.gpa.free(h);
 
         const extra_headers = [_]std.http.Header{
-            .{ .name = "Acp-Connection-Id", .value = conn_id },
+            .{ .name = conn_hdr.name, .value = conn_hdr.value },
         };
 
         var req = client.request(.DELETE, uri, .{
@@ -1397,4 +1497,152 @@ test "RemoteClient HTTP falls back to passive chunked SSE on 405 and delivers li
             th.join();
         }
     }.property, .{ .trials = 1 });
+}
+
+test "RemoteClient HTTP handles POST-only 405 GET, SSE reconnect without re-initializing, and 404 session expiry" {
+    try prop.check({}, struct {
+        fn property(_: void, smith: *std.testing.Smith) !void {
+            const gpa = std.testing.allocator;
+            const io = std.testing.io;
+            const post_only = smith.value(bool);
+
+            const addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+            var listener = try addr.listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            const port = listener.socket.address.getPort();
+
+            const LifecycleServer = struct {
+                io: std.Io,
+                listener: *std.Io.net.Server,
+                post_only: bool,
+                stop: std.atomic.Value(bool) = .init(false),
+                close_sse: std.atomic.Value(bool) = .init(false),
+                init_count: std.atomic.Value(u32) = .init(0),
+                get_count: std.atomic.Value(u32) = .init(0),
+                saw_resume_id: std.atomic.Value(bool) = .init(false),
+                saw_session_hdr: std.atomic.Value(bool) = .init(false),
+
+                fn run(st: *@This()) void {
+                    while (!st.stop.load(.acquire)) {
+                        var stream = st.listener.accept(st.io) catch return;
+                        defer stream.close(st.io);
+                        if (st.stop.load(.acquire)) return;
+
+                        var rbuf: [4096]u8 = undefined;
+                        var wbuf: [4096]u8 = undefined;
+                        var sr = stream.reader(st.io, &rbuf);
+                        var sw = stream.writer(st.io, &wbuf);
+                        var http_srv = std.http.Server.init(&sr.interface, &sw.interface);
+                        var req = http_srv.receiveHead() catch continue;
+
+                        var has_sess = false;
+                        var has_last_id = false;
+                        var it = req.iterateHeaders();
+                        while (it.next()) |h| {
+                            if (std.ascii.eqlIgnoreCase(h.name, "acp-session-id") and
+                                std.mem.eql(u8, h.value, "sess-1"))
+                            {
+                                has_sess = true;
+                            }
+                            if (std.ascii.eqlIgnoreCase(h.name, "last-event-id") and
+                                std.mem.eql(u8, h.value, "ev-1"))
+                            {
+                                has_last_id = true;
+                            }
+                        }
+                        if (has_sess) st.saw_session_hdr.store(true, .release);
+                        if (has_last_id) st.saw_resume_id.store(true, .release);
+
+                        if (req.head.method == .POST) {
+                            var tbuf: [1024]u8 = undefined;
+                            const br = req.readerExpectNone(&tbuf);
+                            var body_buf: [1024]u8 = undefined;
+                            const n = br.readSliceShort(&body_buf) catch 0;
+                            if (std.mem.indexOf(u8, body_buf[0..n], "\"initialize\"") != null) {
+                                _ = st.init_count.fetchAdd(1, .acq_rel);
+                                const hdrs = [_]std.http.Header{
+                                    .{ .name = "content-type", .value = "application/json" },
+                                    .{ .name = "Acp-Session-Id", .value = "sess-1" },
+                                };
+                                req.respond("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":2}}", .{
+                                    .status = .ok,
+                                    .keep_alive = false,
+                                    .extra_headers = &hdrs,
+                                }) catch return;
+                            } else {
+                                req.respond("", .{ .status = .accepted, .keep_alive = false }) catch return;
+                            }
+                        } else if (req.head.method == .GET) {
+                            const g = st.get_count.fetchAdd(1, .acq_rel) + 1;
+                            if (st.post_only) {
+                                req.respond("", .{ .status = .method_not_allowed, .keep_alive = false }) catch return;
+                            } else if (g == 1) {
+                                sw.interface.writeAll(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n" ++
+                                        "id: ev-1\ndata: [{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"t1\"}}}}]\n\n",
+                                ) catch return;
+                                sw.interface.flush() catch return;
+                            } else if (g == 2) {
+                                req.respond("", .{ .status = .not_found, .keep_alive = false }) catch return;
+                            } else {
+                                sw.interface.writeAll(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n" ++
+                                        "id: ev-2\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"replay_complete\"}}}\n\n",
+                                ) catch return;
+                                sw.interface.flush() catch return;
+                                while (!st.close_sse.load(.acquire) and !st.stop.load(.acquire)) {
+                                    std.Io.sleep(st.io, .fromMilliseconds(10), .awake) catch break;
+                                }
+                            }
+                        } else if (req.head.method == .DELETE) {
+                            req.respond("", .{ .status = .no_content, .keep_alive = false }) catch return;
+                        }
+                    }
+                }
+            };
+
+            var srv: LifecycleServer = .{ .io = io, .listener = &listener, .post_only = post_only };
+            const th = try std.Thread.spawn(.{}, LifecycleServer.run, .{&srv});
+
+            var capture: TestCaptureSink = .{};
+            defer capture.deinit(gpa);
+
+            const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/acp", .{port});
+            defer gpa.free(url);
+
+            const client = try RemoteClient.start(gpa, io, capture.sink(), .{
+                .kind = .http,
+                .url = url,
+            });
+            defer client.deinit();
+
+            if (post_only) {
+                var waited: usize = 0;
+                while (waited < 200 and srv.get_count.load(.acquire) == 0) : (waited += 1) {
+                    try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+                }
+                try std.Io.sleep(io, .fromMilliseconds(60), .awake);
+                try std.testing.expect(client.isConnected());
+                try std.testing.expectEqual(@as(u32, 1), srv.init_count.load(.acquire));
+                try std.testing.expectEqual(@as(u32, 1), srv.get_count.load(.acquire));
+            } else {
+                var waited: usize = 0;
+                while (waited < 700 and !capture.contains(io, "replay_complete")) : (waited += 1) {
+                    try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+                }
+                try std.testing.expect(srv.saw_session_hdr.load(.acquire));
+                try std.testing.expect(srv.saw_resume_id.load(.acquire));
+                try std.testing.expectEqual(@as(u32, 2), srv.init_count.load(.acquire));
+                try std.testing.expect(capture.contains(io, "replay_complete"));
+            }
+
+            srv.close_sse.store(true, .release);
+            client.stop();
+            srv.stop.store(true, .release);
+            if (std.Io.net.IpAddress.parse("127.0.0.1", port)) |wake_addr| {
+                if (wake_addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+            } else |_| {}
+            th.join();
+        }
+    }.property, .{ .trials = 2 });
 }

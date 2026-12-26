@@ -173,6 +173,10 @@ pub const PuppetRuntime = struct {
         return self.playback.takeNewlyStartedClip();
     }
 
+    pub fn takeNextDeviceAudioClip(self: *PuppetRuntime, active_device_rate: u32) ?audio.player.StartedClip {
+        return self.playback.takeNextDeviceClip(active_device_rate);
+    }
+
     pub fn isAudioPlaying(self: *const PuppetRuntime) bool {
         return self.playback.isActive();
     }
@@ -438,12 +442,23 @@ pub const PuppetRuntime = struct {
         now_ms: u64,
         gaze: core.avatar.GazeTarget,
     ) !RuntimeSnapshot {
+        return self.stepWithAudioDelta(dt_raw, dt_raw, now_ms, gaze);
+    }
+
+    pub fn stepWithAudioDelta(
+        self: *PuppetRuntime,
+        dt_raw: f32,
+        audio_dt_raw: f32,
+        now_ms: u64,
+        gaze: core.avatar.GazeTarget,
+    ) !RuntimeSnapshot {
         const dt = if (std.math.isFinite(dt_raw) and dt_raw > 0.0) @min(dt_raw, 0.25) else (1.0 / 60.0);
+        const audio_dt = if (std.math.isFinite(audio_dt_raw) and audio_dt_raw >= 0.0) audio_dt_raw else dt;
         self.last_step_ms = now_ms;
 
         const audio_active = self.playback.isActive();
         const audio_step = if (audio_active)
-            self.playback.step(self.gpa, dt)
+            self.playback.step(self.gpa, audio_dt)
         else
             audio.player.PlaybackStep{};
         const vowels = if (!self.settings.motion.lipsync_enabled)

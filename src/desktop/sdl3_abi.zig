@@ -516,6 +516,7 @@ pub const AudioSymbols = struct {
     ) callconv(.c) bool = null,
     SDL_SetAudioStreamGain: ?*const fn (stream: *SDL_AudioStream, gain: f32) callconv(.c) bool = null,
     SDL_PutAudioStreamData: ?*const fn (stream: *SDL_AudioStream, buf: *const anyopaque, len: c_int) callconv(.c) bool = null,
+    SDL_FlushAudioStream: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,
     SDL_GetAudioStreamQueued: ?*const fn (stream: *SDL_AudioStream) callconv(.c) c_int = null,
     SDL_ClearAudioStream: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,
     SDL_ResumeAudioStreamDevice: ?*const fn (stream: *SDL_AudioStream) callconv(.c) bool = null,

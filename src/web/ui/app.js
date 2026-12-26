@@ -239,6 +239,35 @@ function setByPath(obj, path, value) {
   cur[parts[parts.length - 1]] = value;
 }
 
+function sleepMs(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function pollTtsTestOutcome(prevCompleted, prevFailed) {
+  for (let i = 0; i < 40; i += 1) {
+    await sleepMs(150);
+    let st = null;
+    try {
+      st = await apiJson("/api/status");
+    } catch {
+      return { ok: true, label: "Queued", detail: "" };
+    }
+    if (!st) continue;
+    const completed = Number(st.tts_completed_clips ?? 0);
+    const failed = Number(st.tts_failed_jobs ?? 0);
+    const pending = Number(st.tts_pending_jobs ?? 0);
+    if (failed > prevFailed) {
+      return { ok: false, label: "Failed", detail: String(st.tts_last_error || "TTS synthesis failed") };
+    }
+    if (completed > prevCompleted || st.tts_playing) {
+      return { ok: true, label: "Playing", detail: "" };
+    }
+    if (i >= 4 && pending === 0) break;
+  }
+  return { ok: true, label: "Queued", detail: "" };
+}
 function flashButtonLabel(btn, tempLabel, baseLabel, durationMs = 1200) {
   if (!btn) return;
   btn.textContent = tempLabel;
@@ -662,22 +691,40 @@ function bindControls() {
   }
 
   el.btnTtsTest?.addEventListener("click", async () => {
+    if (!el.btnTtsTest || el.btnTtsTest.disabled) return;
+    el.btnTtsTest.disabled = true;
+    el.btnTtsTest.textContent = "...";
     try {
       if (state.saveTimer) {
         clearTimeout(state.saveTimer);
         state.saveTimer = null;
       }
       await flushSave();
+      let prevCompleted = 0;
+      let prevFailed = 0;
+      try {
+        const before = await apiJson("/api/status");
+        prevCompleted = Number(before?.tts_completed_clips ?? 0);
+        prevFailed = Number(before?.tts_failed_jobs ?? 0);
+      } catch {
+        prevCompleted = 0;
+        prevFailed = 0;
+      }
       const text = (el.inpTtsTest?.value || "").trim() || "Hello! Testing puppet voice output.";
       await apiJson("/api/tts/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
       });
-      flashButtonLabel(el.btnTtsTest, "Queued", "Test");
+      const outcome = await pollTtsTestOutcome(prevCompleted, prevFailed);
+      el.btnTtsTest.title = outcome.detail || "";
+      el.btnTtsTest.disabled = false;
+      flashButtonLabel(el.btnTtsTest, outcome.label, "Test", outcome.ok ? 1200 : 2200);
     } catch (err) {
       console.error("TTS test failed:", err);
-      flashButtonLabel(el.btnTtsTest, "Failed", "Test");
+      el.btnTtsTest.title = err?.message || "TTS test failed";
+      el.btnTtsTest.disabled = false;
+      flashButtonLabel(el.btnTtsTest, "Failed", "Test", 2200);
     }
   });
 
